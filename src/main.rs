@@ -1,6 +1,8 @@
 // Release builds on Windows open no console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod callout;
+mod media;
 mod open;
 mod panel;
 mod sidebar;
@@ -8,7 +10,8 @@ mod theme;
 mod update_button;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -134,12 +137,24 @@ impl Markcenter {
     /// The open Document, or why there is none.
     fn content(&self, cx: &Context<Self>) -> Div {
         let message = match &self.content {
-            Content::Document(text) => {
+            Content::Document { text, path } => {
+                // There is one as long as a Document is open.
+                let vault = self.opened_vault().unwrap_or(Path::new("")).to_owned();
+                let place = (vault, path.clone());
+                let (vault, document) = place.clone();
                 return div().flex_1().min_h_0().child(
                     TextView::new(text)
                         .scrollable(true)
                         // Keeps text such as `<name>` visible.
-                        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                        .markdown_extensions(callout::surfaces(
+                            MarkdownExtensions::default().raw_html(false),
+                        ))
+                        .image_source(move |url| media::image(&place.0, &place.1, url))
+                        .on_link_click(move |url, event, window, cx| {
+                            if !event.is_right_click() {
+                                media::open_link(&vault, &document, url, window, cx);
+                            }
+                        })
                         .px_8()
                         .py_4(),
                 );
@@ -164,6 +179,21 @@ impl Markcenter {
             .text_color(cx.theme().muted_foreground)
             .child(Icon::new(IconName::FileText).size_8())
             .child(message)
+            .when(matches!(self.content, Content::NoText), |message| {
+                message.child(
+                    Button::new("open-with-default-app")
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label(tr("Open in the default app", "기본 앱으로 열기"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some((vault, document)) =
+                                this.opened_vault().zip(this.opened_document())
+                            {
+                                cx.open_with_system(&vault.join(document));
+                            }
+                        })),
+                )
+            })
             .when(
                 self.vaults.is_empty() && self.list_problem.is_none(),
                 |message| {
@@ -326,6 +356,7 @@ impl Render for Markcenter {
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
+        .with_http_client(Arc::new(media::Curl))
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
