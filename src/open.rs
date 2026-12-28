@@ -15,8 +15,9 @@ use gpui_kit::*;
 use markcenter::language::tr;
 use markcenter::layout::Opened;
 use markcenter::vault::{Entry, Vault};
+use markcenter::view_text::ViewText;
 
-use crate::Markcenter;
+use crate::{Markcenter, media};
 
 /// How far the tree of the open Vault is.
 pub enum Listing {
@@ -28,7 +29,11 @@ pub enum Listing {
 /// What the middle of the window shows.
 pub enum Content {
     Nothing,
-    Document(Entity<TextViewState>),
+    Document {
+        text: Entity<TextViewState>,
+        /// As `Entry::path` is.
+        path: String,
+    },
     /// No UTF-8 or too long.
     NoText,
     Failed(io::Error),
@@ -134,18 +139,22 @@ impl Markcenter {
         };
         opened.document = Some(path.clone());
         let vault = Vault::local(&opened.vault);
-        let text = cx.background_spawn(async move { vault.read(&path) });
+        let text = cx.background_spawn({
+            let path = path.clone();
+            async move { Ok(vault.read(&path)?.map(|text| ViewText::of(&text))) }
+        });
         self.reading = cx.spawn(async move |this, cx| {
             let text = text.await;
             // Fails only once the window is gone.
             let _ = this.update(cx, |this, cx| {
                 this.content = match text {
-                    Ok(Some(text)) => {
-                        let text = cx.new(|cx| TextViewState::markdown(&text, cx));
+                    Ok(Some(view)) => {
+                        media::refresh_images(cx);
+                        let text = cx.new(|cx| TextViewState::markdown(&view.text, cx));
                         if let Some(at) = at {
-                            scroll_to_source(&text, at, cx);
+                            scroll_to_source(&text, &view, at, cx);
                         }
-                        Content::Document(text)
+                        Content::Document { text, path }
                     }
                     Ok(None) => Content::NoText,
                     Err(error) => Content::Failed(error),
@@ -220,8 +229,10 @@ fn select(tree: &mut TreeState, path: &SharedString, cx: &mut Context<TreeState>
     tree.set_selected_index(tree.index_of(path), cx);
 }
 
-/// Scrolls to what is rendered from the offset `at` of the source, or else from what follows it.
-fn scroll_to_source(text: &Entity<TextViewState>, at: usize, cx: &mut App) {
+/// Scrolls the `text` that shows the `view` to what is rendered from the offset `at` of the source,
+/// or else from what follows it.
+fn scroll_to_source(text: &Entity<TextViewState>, view: &ViewText, at: usize, cx: &mut App) {
+    let at = view.from_source(at);
     let text = text.clone();
     cx.spawn(async move |cx| {
         // A long text is parsed in the background.
@@ -249,7 +260,7 @@ fn scroll_to_source(text: &Entity<TextViewState>, at: usize, cx: &mut App) {
     .detach();
 }
 
-fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {
+pub fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(error.to_string()).title(title), cx);
 }
 
