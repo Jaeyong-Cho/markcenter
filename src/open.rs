@@ -1,0 +1,220 @@
+//! Opening Vaults and Documents.
+
+use std::io;
+use std::iter::Peekable;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::{
+    WindowExt as _, notification::Notification, text::TextViewState, tree::TreeItem,
+};
+use gpui_kit::*;
+use markcenter::language::tr;
+use markcenter::layout::Opened;
+use markcenter::vault::{Entry, Vault};
+
+use crate::Markcenter;
+
+/// How far the tree of the open Vault is.
+pub enum Listing {
+    Loading,
+    Listed,
+    Failed(io::Error),
+}
+
+/// What the middle of the window shows.
+pub enum Content {
+    Nothing,
+    Document(Entity<TextViewState>),
+    /// No UTF-8 or too long.
+    NoText,
+    Failed(io::Error),
+}
+
+impl Markcenter {
+    /// Reads the list of Vaults again. When the open one is not in it, opens the first.
+    pub fn reload_vaults(&mut self, cx: &mut Context<Self>) {
+        match self.vault_list.load() {
+            Ok(vaults) => {
+                self.vaults = vaults;
+                self.list_problem = None;
+                let open = self.opened_vault();
+                if !self.vaults.iter().any(|vault| Some(&**vault) == open) {
+                    match self.vaults.first().cloned() {
+                        Some(vault) => self.open_vault(vault, None, cx),
+                        None => self.close_vault(cx),
+                    }
+                }
+            }
+            Err(error) => self.list_problem = Some(error),
+        }
+        cx.notify();
+    }
+
+    pub fn opened_vault(&self) -> Option<&Path> {
+        Some(&self.layout.opened.as_ref()?.vault)
+    }
+
+    pub fn opened_document(&self) -> Option<&str> {
+        self.layout.opened.as_ref()?.document.as_deref()
+    }
+
+    fn close_vault(&mut self, cx: &mut Context<Self>) {
+        self.layout.opened = None;
+        self.content = Content::Nothing;
+        self.reading = Task::ready(());
+        self.listing = Listing::Loading;
+        self.walk = Task::ready(());
+        self.tree.update(cx, |tree, cx| tree.set_items([], cx));
+        cx.notify();
+    }
+
+    /// Opens the Vault in `folder`, and the `document` in it.
+    pub fn open_vault(
+        &mut self,
+        folder: PathBuf,
+        document: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_vault(cx);
+        self.layout.opened = Some(Opened {
+            vault: folder.clone(),
+            document: None,
+        });
+        if let Some(document) = document {
+            self.open_document(document, cx);
+        }
+        let entries = cx.background_spawn(async move { Vault::local(folder).entries() });
+        self.walk = cx.spawn(async move |this, cx| {
+            let entries = entries.await;
+            // Fails only once the window is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.listing = match entries {
+                    Ok(entries) => {
+                        this.fill_tree(entries, cx);
+                        Listing::Listed
+                    }
+                    Err(error) => Listing::Failed(error),
+                };
+                cx.notify();
+            });
+        });
+    }
+
+    /// Shows the `entries` with the open Document selected.
+    fn fill_tree(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        let open = self.opened_document().map(SharedString::new);
+        self.tree.update(cx, |tree, cx| {
+            tree.set_items(tree_items(&mut entries.into_iter().peekable(), ""), cx);
+            if let Some(open) = open {
+                tree.reveal_item(&open, ScrollStrategy::Center, cx);
+                tree.set_selected_index(tree.index_of(&open), cx);
+            }
+        });
+    }
+
+    /// Opens the Document at `path` in the open Vault. The one before stays until it is read.
+    pub fn open_document(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(opened) = &mut self.layout.opened else {
+            return;
+        };
+        opened.document = Some(path.clone());
+        let vault = Vault::local(&opened.vault);
+        let text = cx.background_spawn(async move { vault.read(&path) });
+        self.reading = cx.spawn(async move |this, cx| {
+            let text = text.await;
+            // Fails only once the window is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.content = match text {
+                    Ok(Some(text)) => {
+                        Content::Document(cx.new(|cx| TextViewState::markdown(&text, cx)))
+                    }
+                    Ok(None) => Content::NoText,
+                    Err(error) => Content::Failed(error),
+                };
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    /// Asks for a folder, and adds it as a Vault.
+    pub fn add_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr("Add", "추가").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = match picked.await {
+                Ok(Ok(Some(folders))) => folders.into_iter().next().map(Ok),
+                Ok(Err(error)) => Some(Err(io::Error::other(error))),
+                // Cancelled.
+                _ => None,
+            };
+            let Some(folder) = folder else {
+                return;
+            };
+            // Fails only once the window is gone.
+            let _ = this.update_in(cx, |this, window, cx| {
+                let added = folder.and_then(|folder| {
+                    this.vault_list.add(&folder)?;
+                    Ok(folder)
+                });
+                match added {
+                    Ok(folder) => {
+                        this.open_vault(folder, None, cx);
+                        this.reload_vaults(cx);
+                    }
+                    Err(error) => notify(
+                        tr("The vault was not added.", "Vault를 추가하지 못했습니다."),
+                        &error,
+                        window,
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Takes the open Vault off the list. Its files stay.
+    pub fn remove_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.opened_vault() else {
+            return;
+        };
+        match self.vault_list.remove(folder) {
+            Ok(()) => self.reload_vaults(cx),
+            Err(error) => notify(
+                tr("The vault was not removed.", "Vault를 빼지 못했습니다."),
+                &error,
+                window,
+                cx,
+            ),
+        }
+    }
+}
+
+fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {
+    window.push_notification(Notification::error(error.to_string()).title(title), cx);
+}
+
+/// The items of the folder at `parent`, which ends in `/` unless it is the Vault itself. `entries`
+/// lists each folder right before what it holds.
+fn tree_items(entries: &mut Peekable<impl Iterator<Item = Entry>>, parent: &str) -> Vec<TreeItem> {
+    let mut items = Vec::new();
+    while let Some(entry) = entries.next_if(|entry| entry.path.starts_with(parent)) {
+        let name = entry.path[parent.len()..].to_owned();
+        let children = if entry.folder {
+            tree_items(entries, &format!("{}/", entry.path))
+        } else {
+            Vec::new()
+        };
+        items.push(
+            TreeItem::new(entry.path, name)
+                .folder(entry.folder)
+                .children(children),
+        );
+    }
+    items
+}
