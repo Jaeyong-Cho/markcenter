@@ -46,6 +46,15 @@ impl Vault {
         Ok(entries)
     }
 
+    /// The paths of the Documents among the `entries`.
+    pub fn documents(&self) -> io::Result<Vec<String>> {
+        let entries = self.entries()?.into_iter();
+        Ok(entries
+            .filter(|entry| !entry.folder)
+            .map(|entry| entry.path)
+            .collect())
+    }
+
     /// The text of the Document at a path that `entries` gives. `None` when the app cannot show it:
     /// it is no UTF-8 or too long.
     pub fn read(&self, document: &str) -> io::Result<Option<String>> {

@@ -14,6 +14,7 @@ driver = ["gpui-kit/driver-in-release"]
 gpui-kit = { version = "=1.1.0", features = ["syntect"] }
 data-url = "0.3"
 dirs = "6"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 ignore = "0.4"
 # The parser of gpui-kit, so that both read a Document the same way.
 markdown = "1"

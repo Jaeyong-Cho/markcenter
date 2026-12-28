@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod callout;
+mod finder;
 mod media;
 mod open;
 mod panel;
@@ -28,11 +29,12 @@ use markcenter::language::{Language, tr};
 use markcenter::layout::{Layout, WindowSize};
 use markcenter::vault_list::VaultList;
 
+use finder::FindBy;
 use open::{Content, Listing};
 use panel::ResizeDrag;
 use update_button::Update;
 
-actions!(markcenter, [Quit]);
+actions!(markcenter, [Quit, FindByName, FindByText]);
 
 /// The size of the window once it is no longer maximized.
 const WINDOW_SIZE: Size<Pixels> = size(px(1400.), px(720.));
@@ -360,12 +362,16 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
-            let quit = if cfg!(target_os = "macos") {
-                "cmd-q"
+            let [quit, find_by_name, find_by_text] = if cfg!(target_os = "macos") {
+                ["cmd-q", "cmd-p", "cmd-shift-f"]
             } else {
-                "ctrl-q"
+                ["ctrl-q", "ctrl-p", "ctrl-shift-f"]
             };
-            cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
+            cx.bind_keys([
+                KeyBinding::new(quit, Quit, None),
+                KeyBinding::new(find_by_name, FindByName, None),
+                KeyBinding::new(find_by_text, FindByText, None),
+            ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             let layout = layout_file()
@@ -379,7 +385,24 @@ fn main() {
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Markcenter::new(layout, window, cx))
+                let app = cx.new(|cx| Markcenter::new(layout, window, cx));
+                // Global, so that the keys work wherever the focus is, or with none.
+                let open_finder = |by| {
+                    let (app, window) = (app.clone(), window.window_handle());
+                    move |cx: &mut App| {
+                        let app = app.clone();
+                        // Once the window has handled the key.
+                        cx.defer(move |cx| {
+                            // Fails only once the window is gone.
+                            let _ = window
+                                .update(cx, |_, window, cx| finder::open(&app, by, window, cx));
+                        });
+                    }
+                };
+                let (by_name, by_text) = (open_finder(FindBy::Name), open_finder(FindBy::Text));
+                cx.on_action(move |_: &FindByName, cx| by_name(cx));
+                cx.on_action(move |_: &FindByText, cx| by_text(cx));
+                app
             })
             .detach_and_log_err(cx);
             cx.activate(true);
