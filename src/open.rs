@@ -3,9 +3,13 @@
 use std::io;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::component::{
-    WindowExt as _, notification::Notification, text::TextViewState, tree::TreeItem,
+    WindowExt as _,
+    notification::Notification,
+    text::TextViewState,
+    tree::{TreeItem, TreeState},
 };
 use gpui_kit::*;
 use markcenter::language::tr;
@@ -106,14 +110,25 @@ impl Markcenter {
         self.tree.update(cx, |tree, cx| {
             tree.set_items(tree_items(&mut entries.into_iter().peekable(), ""), cx);
             if let Some(open) = open {
-                tree.reveal_item(&open, ScrollStrategy::Center, cx);
-                tree.set_selected_index(tree.index_of(&open), cx);
+                select(tree, &open, cx);
             }
         });
     }
 
+    /// Opens the Document at `path`, selects it in the tree, and scrolls to the offset `at` of its
+    /// text.
+    pub fn open_found(&mut self, path: String, at: Option<usize>, cx: &mut Context<Self>) {
+        let item = SharedString::new(&*path);
+        self.open_document_at(path, at, cx);
+        self.tree.update(cx, |tree, cx| select(tree, &item, cx));
+    }
+
     /// Opens the Document at `path` in the open Vault. The one before stays until it is read.
     pub fn open_document(&mut self, path: String, cx: &mut Context<Self>) {
+        self.open_document_at(path, None, cx);
+    }
+
+    fn open_document_at(&mut self, path: String, at: Option<usize>, cx: &mut Context<Self>) {
         let Some(opened) = &mut self.layout.opened else {
             return;
         };
@@ -126,7 +141,11 @@ impl Markcenter {
             let _ = this.update(cx, |this, cx| {
                 this.content = match text {
                     Ok(Some(text)) => {
-                        Content::Document(cx.new(|cx| TextViewState::markdown(&text, cx)))
+                        let text = cx.new(|cx| TextViewState::markdown(&text, cx));
+                        if let Some(at) = at {
+                            scroll_to_source(&text, at, cx);
+                        }
+                        Content::Document(text)
                     }
                     Ok(None) => Content::NoText,
                     Err(error) => Content::Failed(error),
@@ -193,6 +212,41 @@ impl Markcenter {
             ),
         }
     }
+}
+
+/// Selects the Document at `path` in the tree, and shows it there.
+fn select(tree: &mut TreeState, path: &SharedString, cx: &mut Context<TreeState>) {
+    tree.reveal_item(path, ScrollStrategy::Center, cx);
+    tree.set_selected_index(tree.index_of(path), cx);
+}
+
+/// Scrolls to what is rendered from the offset `at` of the source, or else from what follows it.
+fn scroll_to_source(text: &Entity<TextViewState>, at: usize, cx: &mut App) {
+    let text = text.clone();
+    cx.spawn(async move |cx| {
+        // A long text is parsed in the background.
+        while text.read_with(cx, |text, _| text.is_parsing()) {
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+        }
+        text.update(cx, |text, cx| {
+            let rendered = text.rendered_text();
+            let source = rendered.source();
+            let line = source.get(at..).and_then(|rest| rest.lines().next());
+            let line_end = at + line.map_or(0, str::len);
+            let rendered_at = [at..line_end, at..source.len()]
+                .into_iter()
+                .find_map(|range| Some(rendered.range_for_source(range)?.start))
+                // The last lines may render nothing, as the definitions of links do.
+                .or_else(|| Some(rendered.range_for_source(0..at)?.end));
+            if let Some(at) = rendered_at {
+                // Fails only for what is not in the rendered text.
+                let _ = text.reveal_range(at..at, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {

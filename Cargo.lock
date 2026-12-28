@@ -4288,6 +4288,7 @@ dependencies = [
  "dirs 6.0.0",
  "embed-resource",
  "gpui-kit",
+ "icu_normalizer",
  "ignore",
  "serde",
  "serde_json",
