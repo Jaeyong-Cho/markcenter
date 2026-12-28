@@ -1,3 +1,6 @@
+pub mod document;
+pub mod draft;
+pub mod highlight;
 pub mod language;
 pub mod layout;
 pub mod search;

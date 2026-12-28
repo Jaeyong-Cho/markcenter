@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
 };
 use gpui_kit::*;
 use markcenter::language::tr;
 use markcenter::update::{Repository, Version};
 
 use crate::Markcenter;
+use crate::problem::problem;
 
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 
@@ -98,11 +98,15 @@ impl Markcenter {
                 button
                     .label(tr("Restart", "다시 시작"))
                     .tooltip(tr("Restart into the new version", "새 버전으로 다시 시작"))
-                    .on_click(move |_, _, cx| {
-                        cx.set_restart_path(path.clone());
-                        // Quits as `Quit` does, so what `on_app_quit` saves is saved here too.
-                        cx.restart();
-                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let path = path.clone();
+                        let restart = move |cx: &mut App| {
+                            cx.set_restart_path(path.clone());
+                            // Quits as `Quit` does, so what `on_app_quit` saves is saved here too.
+                            cx.restart();
+                        };
+                        this.save_and_quit(restart, window, cx);
+                    }))
             }
         };
         Some(div().mr_2().occlude().child(button))
@@ -113,36 +117,18 @@ impl Markcenter {
         let Update::Available(_, Some(error)) = &self.update else {
             return None;
         };
-        let theme = cx.theme();
-        Some(
-            v_flex()
-                .m_2()
-                .p_3()
-                .gap_2()
-                .text_sm()
-                .border_1()
-                .border_color(theme.border)
-                .rounded(theme.radius)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .font_semibold()
-                        .child(Icon::new(IconName::TriangleAlert).text_color(theme.danger))
-                        .child(tr(
-                            "The update could not be installed.",
-                            "업데이트를 설치하지 못했습니다.",
-                        )),
-                )
-                .child(tr(
-                    "Check the network connection, then press the update button again.",
-                    "네트워크 연결을 확인한 뒤 업데이트 버튼을 다시 누르세요.",
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(error.clone()),
-                ),
-        )
+        Some(problem(
+            tr(
+                "The update could not be installed.",
+                "업데이트를 설치하지 못했습니다.",
+            ),
+            tr(
+                "Check the network connection, then press the update button again.",
+                "네트워크 연결을 확인한 뒤 업데이트 버튼을 다시 누르세요.",
+            )
+            .into(),
+            error.clone(),
+            cx,
+        ))
     }
 }
