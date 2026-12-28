@@ -2,11 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod callout;
+mod editor;
 mod finder;
 mod media;
 mod navigate;
 mod open;
 mod panel;
+mod problem;
 mod sidebar;
 mod theme;
 mod update_button;
@@ -26,17 +28,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use markcenter::draft::Drafts;
 use markcenter::language::{Language, tr};
 use markcenter::layout::{Layout, WindowSize};
 use markcenter::vault_list::VaultList;
 
+use editor::{Mode, OpenDocument};
 use finder::FindBy;
 use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
 use panel::ResizeDrag;
 use update_button::Update;
 
-actions!(markcenter, [Quit, FindByName, FindByText]);
+actions!(markcenter, [Quit, FindByName, FindByText, Save, SwitchMode]);
 
 /// The size of the window once it is no longer maximized.
 const WINDOW_SIZE: Size<Pixels> = size(px(1400.), px(720.));
@@ -52,6 +56,11 @@ struct Markcenter {
     tree: Entity<TreeState>,
     listing: Listing,
     content: Content,
+    mode: Mode,
+    /// Documents that are no longer open, until their changes are safe.
+    left: Vec<Entity<OpenDocument>>,
+    /// To tell the user what happens in the background.
+    window: AnyWindowHandle,
     navigation: Navigation,
     /// Replacing one of these stops it.
     walk: Task<()>,
@@ -79,8 +88,10 @@ impl Markcenter {
         })
         .detach();
         // Not on drop: a drag released outside the window never drops.
-        cx.on_app_quit(|this, _| {
+        cx.on_app_quit(|this, cx| {
             this.save_layout();
+            // Here and not in the future, which gets only a fraction of a second.
+            this.save_all(cx);
             std::future::ready(())
         })
         .detach();
@@ -89,6 +100,8 @@ impl Markcenter {
             if window.is_window_active() {
                 this.reload_vaults(cx);
                 this.update_check = update_button::check(cx);
+            } else {
+                this.save(cx);
             }
         })
         .detach();
@@ -111,6 +124,9 @@ impl Markcenter {
             tree,
             listing: Listing::Loading,
             content: Content::Nothing,
+            mode: Mode::Read,
+            left: Vec::new(),
+            window: window.window_handle(),
             navigation: Navigation::default(),
             walk: Task::ready(()),
             reading: Task::ready(()),
@@ -234,6 +250,12 @@ fn layout_file() -> Option<PathBuf> {
     )
 }
 
+/// Where the app keeps the Drafts that it could not save.
+fn drafts() -> Drafts {
+    let folder = dirs::data_local_dir().unwrap_or_default();
+    Drafts::new(folder.join("markcenter").join("drafts"))
+}
+
 /// Where the user finds the list of Vaults: `markcenter/config.toml` in `~/Library/Application
 /// Support` on macOS, `~/.config` on Linux and `%APPDATA%` on Windows.
 fn vault_list() -> VaultList {
@@ -263,7 +285,7 @@ fn window_bounds(saved: WindowSize, cx: &App) -> WindowBounds {
 }
 
 impl Render for Markcenter {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (left_open, right_open) = (self.layout.left.open, self.layout.right.open);
         // Also the window's title bar. The left panel, when open, holds the traffic lights and the
         // app icon, and the right one the Windows buttons.
@@ -305,6 +327,8 @@ impl Render for Markcenter {
                     .on_click(cx.listener(|this, _, _, cx| this.switch_language(cx))),
             )
             .child(div().flex_1())
+            .children(self.save_status(cx))
+            .children(self.mode_button(cx))
             .children(self.update_button(cx))
             .child(
                 div().mr_2().occlude().child(
@@ -327,6 +351,7 @@ impl Render for Markcenter {
                         })),
                 ),
             );
+        let source = self.source(window, cx);
         h_flex()
             .size_full()
             .items_stretch()
@@ -356,7 +381,8 @@ impl Render for Markcenter {
                     .min_w_0()
                     .child(toolbar)
                     .children(self.update_problem(cx))
-                    .child(self.content(cx)),
+                    .children(self.save_problem(cx))
+                    .child(source.unwrap_or_else(|| self.content(cx))),
             )
             .children(panel::right(self.layout.right, cx))
     }
@@ -369,17 +395,19 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
-            let [quit, find_by_name, find_by_text] = if cfg!(target_os = "macos") {
-                ["cmd-q", "cmd-p", "cmd-shift-f"]
+            let [quit, find_by_name, find_by_text, save, switch_mode] = if cfg!(target_os = "macos")
+            {
+                ["cmd-q", "cmd-p", "cmd-shift-f", "cmd-s", "cmd-e"]
             } else {
-                ["ctrl-q", "ctrl-p", "ctrl-shift-f"]
+                ["ctrl-q", "ctrl-p", "ctrl-shift-f", "ctrl-s", "ctrl-e"]
             };
             cx.bind_keys([
                 KeyBinding::new(quit, Quit, None),
                 KeyBinding::new(find_by_name, FindByName, None),
                 KeyBinding::new(find_by_text, FindByText, None),
+                KeyBinding::new(save, Save, None),
+                KeyBinding::new(switch_mode, SwitchMode, None),
             ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             let layout = layout_file()
                 .map(|file| Layout::load(&file))
@@ -394,25 +422,51 @@ fn main() {
             gpui_kit::open_window(options, cx, |window, cx| {
                 let app = cx.new(|cx| Markcenter::new(layout, window, cx));
                 // Global, so that the keys work wherever the focus is, or with none.
-                let open_finder = |by| {
-                    let (app, window) = (app.clone(), window.window_handle());
-                    move |cx: &mut App| {
-                        let app = app.clone();
-                        // Once the window has handled the key.
-                        cx.defer(move |cx| {
-                            // Fails only once the window is gone.
-                            let _ = window
-                                .update(cx, |_, window, cx| finder::open(&app, by, window, cx));
-                        });
+                on_key::<FindByName>(&app, window, cx, |app, window, cx| {
+                    finder::open(app, FindBy::Name, window, cx);
+                });
+                on_key::<FindByText>(&app, window, cx, |app, window, cx| {
+                    finder::open(app, FindBy::Text, window, cx);
+                });
+                on_key::<Save>(&app, window, cx, |app, _, cx| {
+                    app.update(cx, |app, cx| app.save(cx));
+                });
+                on_key::<SwitchMode>(&app, window, cx, |app, window, cx| {
+                    app.update(cx, |app, cx| app.switch_mode(window, cx));
+                });
+                on_key::<Quit>(&app, window, cx, |app, window, cx| {
+                    app.update(cx, |app, cx| app.save_and_quit(|cx| cx.quit(), window, cx));
+                });
+                window.on_window_should_close(cx, {
+                    let app = app.clone();
+                    move |window, cx| {
+                        app.update(cx, |app, cx| app.save_and_quit(|cx| cx.quit(), window, cx));
+                        // Quitting closes it.
+                        false
                     }
-                };
-                let (by_name, by_text) = (open_finder(FindBy::Name), open_finder(FindBy::Text));
-                cx.on_action(move |_: &FindByName, cx| by_name(cx));
-                cx.on_action(move |_: &FindByText, cx| by_text(cx));
+                });
                 navigate::bind_keys(&app, cx);
                 app
             })
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+/// Has `act` answer the action `A`.
+fn on_key<A: Action>(
+    app: &Entity<Markcenter>,
+    window: &Window,
+    cx: &mut App,
+    act: fn(&Entity<Markcenter>, &mut Window, &mut App),
+) {
+    let (app, window) = (app.clone(), window.window_handle());
+    cx.on_action(move |_: &A, cx| {
+        let app = app.clone();
+        // Once the window has handled the key.
+        cx.defer(move |cx| {
+            // Fails only once the window is gone.
+            let _ = window.update(cx, |_, window, cx| act(&app, window, cx));
+        });
+    });
 }

@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
-use markcenter::vault::Vault;
+use markcenter::vault::{SaveError, Vault};
 use tempfile::TempDir;
 
 /// The Vault in `folder`.
@@ -26,6 +26,14 @@ fn write(folder: &Path, file: &str, text: impl AsRef<[u8]>) {
     let file = folder.join(file);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(file, text).unwrap();
+}
+
+/// The names of all that is in `folder`, hidden or not.
+fn files(folder: &Path) -> Vec<String> {
+    let files = fs::read_dir(folder).unwrap();
+    files
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect()
 }
 
 /// The paths a Vault lists in its order. Those of folders end in `/`.
@@ -158,4 +166,98 @@ fn a_vault_or_document_that_is_gone_is_an_error() {
     assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
     let gone = open(dir.path()).read("gone.md");
     assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
+}
+
+#[test]
+fn a_save_replaces_the_text_that_was_last_read() {
+    let dir = folder_with(&["guide/a.md"]);
+    let vault = open(dir.path());
+
+    vault.save("guide/a.md", "guide/a.md", "새 글\r\n").unwrap();
+
+    let read = vault.read("guide/a.md").unwrap();
+    assert_eq!(read.as_deref(), Some("새 글\r\n"));
+    assert_eq!(files(&dir.path().join("guide")), ["a.md"]);
+}
+
+#[test]
+fn a_save_leaves_a_document_that_was_changed_outside() {
+    let dir = folder_with(&["a.md"]);
+    let vault = open(dir.path());
+    write(dir.path(), "a.md", "theirs");
+
+    let saved = vault.save("a.md", "a.md", "mine");
+
+    assert!(matches!(saved, Err(SaveError::Changed)), "{saved:?}");
+    assert_eq!(vault.read("a.md").unwrap().as_deref(), Some("theirs"));
+    assert_eq!(files(dir.path()), ["a.md"]);
+}
+
+#[test]
+fn a_save_does_not_bring_back_a_document_that_was_deleted_outside() {
+    let dir = folder_with(&["a.md"]);
+    let vault = open(dir.path());
+    fs::remove_file(dir.path().join("a.md")).unwrap();
+
+    let saved = vault.save("a.md", "a.md", "mine");
+    assert!(matches!(saved, Err(SaveError::Changed)), "{saved:?}");
+    assert!(files(dir.path()).is_empty());
+
+    // Unlike one whose Vault is gone, as with a disk that was taken out.
+    let vault = open(&dir.path().join("gone"));
+    let saved = vault.save("a.md", "a.md", "mine");
+    assert!(matches!(saved, Err(SaveError::Failed(_))), "{saved:?}");
+}
+
+#[test]
+fn a_read_only_document_is_not_saved() {
+    let dir = folder_with(&["a.md"]);
+    let file = dir.path().join("a.md");
+    let writable = fs::metadata(&file).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&file, read_only).unwrap();
+
+    let saved = open(dir.path()).save("a.md", "a.md", "mine");
+
+    // Windows does not delete it otherwise.
+    fs::set_permissions(&file, writable).unwrap();
+    assert!(matches!(saved, Err(SaveError::Failed(_))), "{saved:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a.md");
+    assert_eq!(files(dir.path()), ["a.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_keeps_the_permissions_and_a_symlink() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let elsewhere = folder_with(&["real.md"]);
+    let real = elsewhere.path().join("real.md");
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+    let dir = folder_with(&[]);
+    let link = dir.path().join("link.md");
+    symlink(&real, &link).unwrap();
+
+    open(dir.path()).save("link.md", "real.md", "new").unwrap();
+
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+    let mode = fs::metadata(&real).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_document_in_a_read_only_folder_is_not_saved() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = folder_with(&["a.md"]);
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+    let saved = open(dir.path()).save("a.md", "a.md", "mine");
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(saved, Err(SaveError::Failed(_))), "{saved:?}");
+    assert_eq!(fs::read_to_string(dir.path().join("a.md")).unwrap(), "a.md");
 }

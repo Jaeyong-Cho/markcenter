@@ -3,6 +3,7 @@
 use std::io;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::component::{
     WindowExt as _,
@@ -11,14 +12,16 @@ use gpui_kit::component::{
     tree::{TreeItem, TreeState},
 };
 use gpui_kit::*;
+use markcenter::document::Document;
 use markcenter::language::tr;
 use markcenter::layout::Opened;
 use markcenter::link::Documents;
 use markcenter::vault::{Entry, Vault};
 use markcenter::view_text::ViewText;
 
+use crate::editor::OpenDocument;
 use crate::navigate::{Navigation, Position};
-use crate::{Markcenter, media};
+use crate::{Markcenter, drafts, media};
 
 /// How far the tree of the open Vault is.
 pub enum Listing {
@@ -35,7 +38,10 @@ pub enum Content {
         /// As `Entry::path` is.
         path: String,
         /// What `text` was given.
-        view: ViewText,
+        view: Box<ViewText>,
+        document: Entity<OpenDocument>,
+        /// The `changes` of the `document` that the `view` was made of.
+        changes: usize,
     },
     /// No UTF-8 or too long.
     NoText,
@@ -72,7 +78,7 @@ impl Markcenter {
 
     fn close_vault(&mut self, cx: &mut Context<Self>) {
         self.layout.opened = None;
-        self.content = Content::Nothing;
+        self.set_content(Content::Nothing, cx);
         self.navigation = Navigation::default();
         self.reading = Task::ready(());
         self.listing = Listing::Loading;
@@ -152,28 +158,73 @@ impl Markcenter {
         opened.document = Some(path.clone());
         self.navigation.start_reading();
         let vault = Vault::local(&opened.vault);
+        // The file may not have its changes yet.
+        let edited = self.left.iter().chain(self.open_editor()).find(|open| {
+            let open = open.read(cx);
+            !open.untouched() && *open.document.vault() == vault && open.document.path() == path
+        });
+        let edited = edited.cloned();
+        let (known, changes) = match &edited {
+            Some(open) => {
+                let open = open.read(cx);
+                open.take_source(cx);
+                (Some(open.document.clone()), open.changes)
+            }
+            None => (None, 0),
+        };
+        let drafts = drafts();
         let text = cx.background_spawn({
             let path = path.clone();
-            async move { Ok(vault.read(&path)?.map(|text| ViewText::of(&text))) }
+            async move {
+                let document = match known {
+                    Some(document) => document,
+                    None => match Document::open(vault, path, drafts)? {
+                        Some(document) => Arc::new(document),
+                        None => return Ok(None),
+                    },
+                };
+                let view = ViewText::of(&document.text());
+                let draft = document.has_draft();
+                Ok(Some((view, document, draft)))
+            }
         });
         self.reading = cx.spawn(async move |this, cx| {
             let text = text.await;
             // Fails only once the window is gone.
             let _ = this.update(cx, |this, cx| {
-                this.content = match text {
-                    Ok(Some(view)) => {
+                let content = match text {
+                    Ok(Some((view, document, draft))) => {
                         media::refresh_images(cx);
                         let text = this.navigation.end_reading(&view.text, cx);
-                        Content::Document { text, path, view }
+                        let document = edited.unwrap_or_else(|| {
+                            let document = cx.new(|_| OpenDocument::new(document, draft));
+                            cx.observe(&document, |this, document, cx| {
+                                this.document_changed(&document, cx);
+                            })
+                            .detach();
+                            document
+                        });
+                        this.left.retain(|left| *left != document);
+                        if draft {
+                            document.update(cx, |document, cx| document.save(cx));
+                        }
+                        Content::Document {
+                            text,
+                            path,
+                            view: Box::new(view),
+                            document,
+                            changes,
+                        }
                     }
                     Ok(None) => Content::NoText,
                     Err(error) => Content::Failed(error),
                 };
+                this.set_content(content, cx);
                 if !matches!(this.content, Content::Document { .. }) {
                     this.navigation.fail_reading();
                 }
+                this.place_caret(cx);
                 this.settle(cx);
-                cx.notify();
             });
         });
         cx.notify();
@@ -243,7 +294,7 @@ pub fn select(tree: &mut TreeState, path: &SharedString, cx: &mut Context<TreeSt
     tree.set_selected_index(tree.index_of(path), cx);
 }
 
-pub fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {
+pub fn notify(title: &'static str, error: impl ToString, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(error.to_string()).title(title), cx);
 }
 

@@ -1,4 +1,7 @@
+pub mod document;
+pub mod draft;
 pub mod heading;
+pub mod highlight;
 pub mod history;
 pub mod language;
 pub mod layout;

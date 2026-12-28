@@ -24,6 +24,7 @@ use markcenter::language::tr;
 use markcenter::link::{Destination, Documents, Lead, Place};
 use markcenter::view_text::heading_marked;
 
+use crate::editor::Mode;
 use crate::open::{Content, Listing, select};
 use crate::{Markcenter, media};
 
@@ -72,6 +73,15 @@ impl Navigation {
     pub fn set_documents(&mut self, documents: Documents) {
         self.documents = documents;
         self.marked = None;
+    }
+
+    /// Has the open Document go to the `position`, once its text is there.
+    pub fn go_next(&mut self, position: Position) {
+        self.going = Some(position);
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.reading
     }
 
     /// The open Document is being read.
@@ -159,6 +169,7 @@ impl Markcenter {
     fn go(&mut self, document: String, position: Position, cx: &mut Context<Self>) {
         self.navigation.going = Some(position);
         if self.shows(&document) {
+            self.place_caret(cx);
             self.settle(cx);
             cx.notify();
         } else {
@@ -180,6 +191,13 @@ impl Markcenter {
     /// Where the user is.
     fn stop(&self, cx: &App) -> Option<Stop> {
         let document = self.opened_document()?.to_owned();
+        if self.mode == Mode::Edit
+            && !self.navigation.reading
+            && let Some(caret) = self.open_editor().and_then(|open| open.read(cx).caret(cx))
+        {
+            let position = Position::Source(caret);
+            return Some(Stop { document, position });
+        }
         let position = match (&self.navigation.going, &self.content) {
             (Some(position), _) => position.clone(),
             (None, Content::Document { text, .. }) => {
@@ -269,8 +287,28 @@ impl Markcenter {
             self.mark_missing(&rendered, cx);
             self.navigation.marked = Some(rendered);
         }
-        if let Some(position) = self.navigation.going.take() {
+        // The view cannot scroll while the editor is in its place.
+        if self.mode == Mode::Read
+            && let Some(position) = self.navigation.going.take()
+        {
             self.scroll_to(position, cx);
+        }
+    }
+
+    /// Puts the caret of the editor to where the user wants to be in the open Document.
+    pub fn place_caret(&self, cx: &mut Context<Self>) {
+        let Content::Document { view, document, .. } = &self.content else {
+            return;
+        };
+        let at = match &self.navigation.going {
+            Some(Position::Source(at)) => Some(*at),
+            Some(Position::Heading(fragment)) => {
+                fragment.find(&view.headings).map(|heading| heading.at)
+            }
+            _ => None,
+        };
+        if let Some(at) = at {
+            document.update(cx, |document, cx| document.go_to(at, cx));
         }
     }
 
@@ -325,7 +363,10 @@ impl Markcenter {
 
     /// Has the Links to a name that no Document has look faint.
     fn mark_missing(&self, rendered: &RenderedText, cx: &mut Context<Self>) {
-        let Content::Document { text, path, view } = &self.content else {
+        let Content::Document {
+            text, path, view, ..
+        } = &self.content
+        else {
             return;
         };
         let theme = cx.theme();

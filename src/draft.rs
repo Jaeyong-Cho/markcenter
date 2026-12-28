@@ -1,0 +1,74 @@
+//! The Drafts kept on this computer because they could not be saved. Independent of GPUI.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::vault::{temporary_beside, write_through};
+
+/// The folder that holds them, each in a file of its own.
+#[derive(Clone, Debug)]
+pub struct Drafts {
+    folder: PathBuf,
+}
+
+/// The user's changes to a Document that are not yet saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    /// The `Vault::id` of its Vault.
+    pub vault: String,
+    /// The path of its Document in the Vault.
+    pub document: String,
+    /// The text of the Document that it was made from.
+    pub base: String,
+    pub text: String,
+}
+
+impl Drafts {
+    pub fn new(folder: impl Into<PathBuf>) -> Self {
+        Self {
+            folder: folder.into(),
+        }
+    }
+
+    pub fn load(&self, vault: &str, document: &str) -> io::Result<Option<Draft>> {
+        match fs::read(self.file(vault, document)) {
+            Ok(draft) => Ok(Some(serde_json::from_slice(&draft)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Keeps the `draft` in place of an earlier one of its Document.
+    pub fn keep(&self, draft: &Draft) -> io::Result<()> {
+        fs::create_dir_all(&self.folder)?;
+        let file = self.file(&draft.vault, &draft.document);
+        let new = temporary_beside(&file);
+        let kept = write_through(&new, &serde_json::to_string(draft)?)
+            .and_then(|()| fs::rename(&new, &file));
+        if kept.is_err() {
+            // It may not even be there.
+            let _ = fs::remove_file(&new);
+        }
+        kept
+    }
+
+    pub fn discard(&self, vault: &str, document: &str) -> io::Result<()> {
+        match fs::remove_file(self.file(vault, document)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    }
+
+    /// Named by a hash, since a path can be too long for a name. FNV-1a, since that of the standard
+    /// library may change with its version, and a newer app must still find the Draft.
+    fn file(&self, vault: &str, document: &str) -> PathBuf {
+        let bytes = vault.bytes().chain([0]).chain(document.bytes());
+        let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        self.folder.join(format!("{hash:016x}.json"))
+    }
+}
