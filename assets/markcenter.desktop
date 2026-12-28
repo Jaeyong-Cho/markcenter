@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=markcenter
+Comment=Read and edit the Markdown documents of a folder
+Exec=markcenter
+Icon=markcenter
+Terminal=false
+Categories=Office;TextEditor;
