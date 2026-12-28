@@ -7,6 +7,7 @@ mod open;
 mod panel;
 mod sidebar;
 mod theme;
+mod update_button;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use markcenter::vault_list::VaultList;
 
 use open::{Content, Listing};
 use panel::ResizeDrag;
+use update_button::Update;
 
 actions!(markcenter, [Quit]);
 
@@ -49,6 +51,9 @@ struct Markcenter {
     /// Replacing one of these stops it.
     walk: Task<()>,
     reading: Task<()>,
+    update: Update,
+    /// Replacing it checks at once.
+    update_check: Task<()>,
 }
 
 impl Markcenter {
@@ -78,6 +83,7 @@ impl Markcenter {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reload_vaults(cx);
+                this.update_check = update_button::check(cx);
             }
         })
         .detach();
@@ -102,6 +108,8 @@ impl Markcenter {
             content: Content::Nothing,
             walk: Task::ready(()),
             reading: Task::ready(()),
+            update: Update::None,
+            update_check: update_button::check(cx),
         };
         if let Some(opened) = opened {
             this.open_vault(opened.vault, opened.document, cx);
@@ -288,6 +296,7 @@ impl Render for Markcenter {
                     .on_click(cx.listener(|this, _, _, cx| this.switch_language(cx))),
             )
             .child(div().flex_1())
+            .children(self.update_button(cx))
             .child(
                 div().mr_2().occlude().child(
                     Button::new("right-panel")
@@ -337,6 +346,7 @@ impl Render for Markcenter {
                     .flex_1()
                     .min_w_0()
                     .child(toolbar)
+                    .children(self.update_problem(cx))
                     .child(self.content(cx)),
             )
             .children(panel::right(self.layout.right, cx))
