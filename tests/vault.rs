@@ -1,0 +1,161 @@
+//! What a Vault shows of a real folder.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::Command;
+
+use markcenter::vault::Vault;
+use tempfile::TempDir;
+
+/// The Vault in `folder`.
+fn open(folder: &Path) -> Vault {
+    Vault::local(folder)
+}
+
+/// A new folder holding `files`, each with its path as its text.
+fn folder_with(files: &[&str]) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for file in files {
+        write(dir.path(), file, file);
+    }
+    dir
+}
+
+fn write(folder: &Path, file: &str, text: impl AsRef<[u8]>) {
+    let file = folder.join(file);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+/// The paths a Vault lists in its order. Those of folders end in `/`.
+fn listed(vault: &Vault) -> Vec<String> {
+    let entries = vault.entries().unwrap().into_iter();
+    entries
+        .map(|entry| entry.path + if entry.folder { "/" } else { "" })
+        .collect()
+}
+
+#[test]
+fn a_vault_lists_folders_first_then_documents_by_name() {
+    let dir = folder_with(&[
+        "readme.md",
+        "Zebra.MARKDOWN",
+        "apple.Md",
+        "guide/b.md",
+        "guide/deep/a.md",
+        "guide-2.md",
+        "문서/첫 글.md",
+        "picture.png",
+        "md",
+    ]);
+    fs::create_dir(dir.path().join("Empty")).unwrap();
+
+    assert_eq!(
+        listed(&open(dir.path())),
+        [
+            "Empty/",
+            "guide/",
+            "guide/deep/",
+            "guide/deep/a.md",
+            "guide/b.md",
+            "문서/",
+            "문서/첫 글.md",
+            "apple.Md",
+            "guide-2.md",
+            "readme.md",
+            "Zebra.MARKDOWN",
+        ]
+    );
+}
+
+#[test]
+fn hidden_items_and_those_git_ignores_are_left_out() {
+    let dir = folder_with(&[
+        ".hidden.md",
+        ".obsidian/notes.md",
+        "build/out.md",
+        "docs/draft.md",
+        "docs/kept.md",
+        "docs/private.md",
+        "excluded.md",
+        "kept.md",
+    ]);
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(dir.path())
+        .status();
+    assert!(git.unwrap().success());
+    write(dir.path(), ".gitignore", "build/\ndraft.md\n");
+    write(dir.path(), "docs/.gitignore", "/private.md\n");
+    write(dir.path(), ".git/info/exclude", "excluded.md\n");
+    // Means something to other programs, not to git.
+    write(dir.path(), ".ignore", "kept.md\n");
+
+    assert_eq!(
+        listed(&open(dir.path())),
+        ["docs/", "docs/kept.md", "kept.md"]
+    );
+    // Also when the Vault is a folder within the repository.
+    assert_eq!(listed(&open(&dir.path().join("docs"))), ["kept.md"]);
+}
+
+/// Creating a symlink takes a privilege on Windows.
+#[cfg(unix)]
+#[test]
+fn folders_behind_a_symlink_are_left_out_but_not_documents() {
+    use std::os::unix::fs::symlink;
+
+    let elsewhere = folder_with(&["inside.md"]);
+    let dir = folder_with(&["real/a.md"]);
+    symlink(elsewhere.path(), dir.path().join("linked")).unwrap();
+    symlink(elsewhere.path(), dir.path().join("linked.md")).unwrap();
+    symlink(dir.path(), dir.path().join("real/loop")).unwrap();
+    symlink("gone.md", dir.path().join("broken.md")).unwrap();
+    symlink(
+        elsewhere.path().join("inside.md"),
+        dir.path().join("document.md"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        listed(&open(dir.path())),
+        ["real/", "real/a.md", "document.md"]
+    );
+    // The Vault itself may be reached through one.
+    assert_eq!(listed(&open(&dir.path().join("linked"))), ["inside.md"]);
+}
+
+#[test]
+fn a_document_reads_as_it_is_written() {
+    let dir = folder_with(&[]);
+    let text = "# 제목\r\n\r\nText\n";
+    write(dir.path(), "문서/첫 글.md", text);
+
+    let read = open(dir.path()).read("문서/첫 글.md").unwrap();
+
+    assert_eq!(read.as_deref(), Some(text));
+}
+
+#[test]
+fn a_document_that_is_no_utf_8_or_exceeds_1_mib_has_no_text() {
+    let dir = folder_with(&[]);
+    write(dir.path(), "latin.md", b"caf\xe9");
+    write(dir.path(), "limit.md", "a".repeat(1024 * 1024));
+    write(dir.path(), "long.md", "a".repeat(1024 * 1024 + 1));
+    let vault = open(dir.path());
+
+    assert_eq!(vault.read("latin.md").unwrap(), None);
+    assert!(vault.read("limit.md").unwrap().is_some());
+    assert_eq!(vault.read("long.md").unwrap(), None);
+}
+
+#[test]
+fn a_vault_or_document_that_is_gone_is_an_error() {
+    let dir = folder_with(&[]);
+
+    let gone = open(&dir.path().join("gone")).entries();
+    assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
+    let gone = open(dir.path()).read("gone.md");
+    assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
+}

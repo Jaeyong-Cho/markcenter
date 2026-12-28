@@ -1,8 +1,9 @@
-//! What the app remembers of its window from one run to the next. Independent of GPUI.
+//! What the app remembers of its window, and of what was open in it, from one run to the next.
+//! Independent of GPUI.
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,15 @@ impl Default for Panel {
     }
 }
 
+/// What the user has open.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Opened {
+    /// The folder of the Vault.
+    pub vault: PathBuf,
+    /// The path of the Document within the Vault.
+    pub document: Option<String>,
+}
+
 /// The `language` is `None` until the user has switched it.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +56,7 @@ pub struct Layout {
     pub window: WindowSize,
     pub left: Panel,
     pub right: Panel,
+    pub opened: Option<Opened>,
 }
 
 impl Layout {

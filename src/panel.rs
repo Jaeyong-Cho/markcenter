@@ -40,7 +40,7 @@ fn width(panel: Panel) -> Option<Pixels> {
         .then(|| clamped_width(px(width.unwrap_or(DEFAULT_WIDTH))))
 }
 
-pub fn left(panel: Panel, cx: &Context<Markcenter>) -> Option<Div> {
+pub fn left(panel: Panel, body: Div, cx: &Context<Markcenter>) -> Option<Div> {
     let content = v_flex()
         .w(width(panel)?)
         .h_full()
@@ -52,7 +52,8 @@ pub fn left(panel: Panel, cx: &Context<Markcenter>) -> Option<Div> {
             TitleBar::new()
                 .window_controls(false)
                 .child(theme::app_icon(cx)),
-        );
+        )
+        .child(body);
     Some(resizable(content, ResizeDrag::Left))
 }
 

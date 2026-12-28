@@ -1,9 +1,10 @@
-//! The file that keeps the panels, the language and the window size from one run to the next.
+//! The file that keeps the panels, the language, the window size and what is open from one run to
+//! the next.
 
 use std::fs;
 
 use markcenter::language::Language;
-use markcenter::layout::{Layout, Panel, WindowSize};
+use markcenter::layout::{Layout, Opened, Panel, WindowSize};
 
 #[test]
 fn a_saved_layout_loads_again_from_a_directory_that_was_not_there() {
@@ -26,6 +27,10 @@ fn a_saved_layout_loads_again_from_a_directory_that_was_not_there() {
             },
             language: Some(Language::Korean),
             window,
+            opened: Some(Opened {
+                vault: "/home/me/notes".into(),
+                document: Some("문서/첫 글.md".into()),
+            }),
         };
 
         layout.save(&file).unwrap();
@@ -51,6 +56,7 @@ fn both_panels_are_open_when_the_file_is_missing_or_malformed() {
         assert_eq!((layout.left, layout.right), (open, open));
         assert_eq!(layout.language, None);
         assert_eq!(layout.window, WindowSize::Maximized);
+        assert_eq!(layout.opened, None);
     }
 }
 

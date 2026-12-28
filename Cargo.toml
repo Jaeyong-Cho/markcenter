@@ -13,10 +13,13 @@ driver = ["gpui-kit/driver-in-release"]
 # Pinned (ADR 0001). Cargo.lock holds the transitive GPUI crates; CI builds with --locked.
 gpui-kit = { version = "=1.1.0", features = ["syntect"] }
 dirs = "6"
+ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"
 toml = "1"
+# Writes the file that the user also edits, keeping its comments.
+toml_edit = "0.25"
 
 [build-dependencies]
 embed-resource = "3"

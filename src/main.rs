@@ -1,22 +1,30 @@
 // Release builds on Windows open no console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod open;
 mod panel;
+mod sidebar;
 mod theme;
 
+use std::io;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, TitleBar,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    text::{MarkdownExtensions, TextView},
+    tree::TreeState,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markcenter::language::{Language, tr};
 use markcenter::layout::{Layout, WindowSize};
+use markcenter::vault_list::VaultList;
 
+use open::{Content, Listing};
 use panel::ResizeDrag;
 
 actions!(markcenter, [Quit]);
@@ -25,11 +33,23 @@ actions!(markcenter, [Quit]);
 const WINDOW_SIZE: Size<Pixels> = size(px(1400.), px(720.));
 
 struct Markcenter {
+    /// Also names what is open.
     layout: Layout,
+    vault_list: VaultList,
+    /// The folders of the Vaults, as last read.
+    vaults: Vec<PathBuf>,
+    /// Why the list could not be read again.
+    list_problem: Option<io::Error>,
+    tree: Entity<TreeState>,
+    listing: Listing,
+    content: Content,
+    /// Replacing one of these stops it.
+    walk: Task<()>,
+    reading: Task<()>,
 }
 
 impl Markcenter {
-    fn new(layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mut layout: Layout, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_bounds(window, |this, window, _| {
             this.layout.window = if window.is_fullscreen() {
                 WindowSize::Fullscreen
@@ -51,7 +71,40 @@ impl Markcenter {
             std::future::ready(())
         })
         .detach();
-        Self { layout }
+        // The user may have edited the list meanwhile.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.reload_vaults(cx);
+            }
+        })
+        .detach();
+        let tree = cx.new(|cx| TreeState::new(cx));
+        cx.observe(&tree, |this, tree, cx| {
+            let selected = tree.read(cx).selected_item();
+            if let Some(document) = selected.filter(|item| !item.is_folder())
+                && this.opened_document() != Some(&document.id)
+            {
+                this.open_document(document.id.to_string(), cx);
+            }
+        })
+        .detach();
+        let opened = layout.opened.take();
+        let mut this = Self {
+            layout,
+            vault_list: vault_list(),
+            vaults: Vec::new(),
+            list_problem: None,
+            tree,
+            listing: Listing::Loading,
+            content: Content::Nothing,
+            walk: Task::ready(()),
+            reading: Task::ready(()),
+        };
+        if let Some(opened) = opened {
+            this.open_vault(opened.vault, opened.document, cx);
+        }
+        this.reload_vaults(cx);
+        this
     }
 
     fn switch_language(&mut self, cx: &mut Context<Self>) {
@@ -69,6 +122,55 @@ impl Markcenter {
             eprintln!("{}: {error}", file.display());
         }
     }
+
+    /// The open Document, or why there is none.
+    fn content(&self, cx: &Context<Self>) -> Div {
+        let message = match &self.content {
+            Content::Document(text) => {
+                return div().flex_1().min_h_0().child(
+                    TextView::new(text)
+                        .scrollable(true)
+                        // Keeps text such as `<name>` visible.
+                        .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                        .px_8()
+                        .py_4(),
+                );
+            }
+            Content::Nothing => tr("No document is open.", "열린 문서가 없습니다.").into(),
+            Content::NoText => tr(
+                "This document is too long, or is not UTF-8 text.",
+                "이 문서는 너무 길거나 UTF-8 텍스트가 아닙니다.",
+            )
+            .into(),
+            Content::Failed(error) => tr(
+                format!("This document cannot be read: {error}"),
+                format!("이 문서를 읽을 수 없습니다: {error}"),
+            ),
+        };
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(IconName::FileText).size_8())
+            .child(message)
+            .when(
+                self.vaults.is_empty() && self.list_problem.is_none(),
+                |message| {
+                    message.child(
+                        Button::new("add-vault")
+                            .small()
+                            .icon(IconName::FolderPlus)
+                            .label(tr("Add a vault…", "Vault 추가…"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_vault(window, cx)),
+                            ),
+                    )
+                },
+            )
+    }
 }
 
 /// Has the app and its UI components speak `language`.
@@ -84,6 +186,18 @@ fn layout_file() -> Option<PathBuf> {
             .join("markcenter")
             .join("layout.toml"),
     )
+}
+
+/// Where the user finds the list of Vaults: `markcenter/config.toml` in `~/Library/Application
+/// Support` on macOS, `~/.config` on Linux and `%APPDATA%` on Windows.
+fn vault_list() -> VaultList {
+    VaultList {
+        file: dirs::config_dir()
+            .unwrap_or_default()
+            .join("markcenter")
+            .join("config.toml"),
+        home: dirs::home_dir(),
+    }
 }
 
 /// The window opens centered, in the state the `Layout` remembers.
@@ -165,15 +279,6 @@ impl Render for Markcenter {
                         })),
                 ),
             );
-        let placeholder = v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(Icon::new(IconName::FileText).size_8())
-            .child(tr("No document is open.", "열린 문서가 없습니다."));
         h_flex()
             .size_full()
             .items_stretch()
@@ -192,13 +297,17 @@ impl Render for Markcenter {
                     cx.notify();
                 }),
             )
-            .children(panel::left(self.layout.left, cx))
+            .children(panel::left(
+                self.layout.left,
+                sidebar::content(self, cx),
+                cx,
+            ))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .child(toolbar)
-                    .child(placeholder),
+                    .child(self.content(cx)),
             )
             .children(panel::right(self.layout.right, cx))
     }
