@@ -19,8 +19,10 @@ use markcenter::document::{Document, Unsaved};
 use markcenter::highlight;
 use markcenter::language::tr;
 use markcenter::vault::SaveError;
+use markcenter::view_text::ViewText;
 
 use crate::Markcenter;
+use crate::navigate::Position;
 use crate::open::{Content, notify};
 use crate::problem::problem;
 
@@ -97,6 +99,12 @@ impl OpenDocument {
             let caret = self.caret;
             editor.update(cx, |editor, cx| editor.set_selected_range(caret..caret, cx));
         }
+    }
+
+    /// The offset of the caret in the Document's text. `None` when it was never edited.
+    pub fn caret(&self, cx: &App) -> Option<usize> {
+        let editor = self.editor.as_ref()?.read(cx);
+        Some(self.document.from_source(editor.cursor()))
     }
 
     fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
@@ -297,19 +305,43 @@ impl Markcenter {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         } else {
             window.blur(cx);
-            let state = document.read(cx);
-            if state.changes == *changes {
+            // A Document that is still being read is rendered anyway.
+            if document.read(cx).changes == *changes || self.navigation.is_reading() {
                 self.mode = Mode::Read;
+                self.settle(cx);
             } else {
-                // Once the text is rendered anew.
-                state.take_source(cx);
-                let caret = state.editor.as_ref().map(|editor| editor.read(cx).cursor());
-                let caret = caret.map(|caret| state.document.from_source(caret));
-                let path = state.document.path().to_owned();
-                self.show_document(path, caret, Some(Mode::Read), cx);
+                self.render_source(cx);
             }
         }
         cx.notify();
+    }
+
+    /// Renders the source as it was edited, then shows that at the caret.
+    fn render_source(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.open_editor() else {
+            return;
+        };
+        let open = open.read(cx);
+        open.take_source(cx);
+        let caret = open.caret(cx).unwrap_or_default();
+        let (document, made_of) = (open.document.clone(), open.changes);
+        self.navigation.go_next(Position::Source(caret));
+        self.navigation.start_reading();
+        let rendered = cx.background_spawn(async move { ViewText::of(&document.text()) });
+        self.reading = cx.spawn(async move |this, cx| {
+            let rendered = rendered.await;
+            // Fails only once the window is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.navigation.end_reading(&rendered.text, cx);
+                if let Content::Document { view, changes, .. } = &mut this.content {
+                    **view = rendered;
+                    *changes = made_of;
+                }
+                this.mode = Mode::Read;
+                this.settle(cx);
+                cx.notify();
+            });
+        });
     }
 
     /// The source of the open Document, when that is what to show.

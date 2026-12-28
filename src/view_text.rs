@@ -1,18 +1,29 @@
 //! The Markdown that the rendered view is given for a Document. Independent of GPUI.
 //!
 //! The view draws only a callout whose marker is alone on its line and names a kind it knows, and
-//! shows math within a line like any text. So the source is rewritten for it, with a way back from
-//! each place in the result. Everything else stays as it is.
+//! shows math within a line like any text. It knows no `[[name]]`, and has no place for a button in a
+//! heading. So the source is rewritten for it, with a way back from each place in the result.
+//! Everything else stays as it is.
 
 use std::ops::Range;
-use std::panic;
 
 use markdown::mdast::Node;
-use markdown::{Constructs, ParseOptions};
+
+use crate::heading::{Heading, headings_in};
+use crate::link::{Destination, Link, as_standard, links_in};
+use crate::parse::{parse, range};
 
 /// Ends the name of a callout that starts with its own title, as a heading. The title of any other
 /// is that of its kind.
 pub const TITLED: &str = "-titled";
+
+/// What the math that marks a heading starts with. Its number follows.
+const HEADING_MARK: &str = "markcenter-heading:";
+
+/// The place in `ViewText::headings` of the one that the `math` in it marks.
+pub fn heading_marked(math: &str) -> Option<usize> {
+    math.strip_prefix(HEADING_MARK)?.parse().ok()
+}
 
 /// The kind of a callout. Each has a look of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,18 +95,35 @@ impl Callout {
 }
 
 /// A Document as the rendered view is given it, with the places of the source in it.
+#[derive(Default)]
 pub struct ViewText {
     pub text: String,
     /// What was rewritten: where it is in the source, and in `text`. In order.
     rewritten: Vec<(Range<usize>, Range<usize>)>,
+    pub headings: Vec<Heading>,
+    pub links: Vec<Link>,
+    /// Where each block starts in `text`, without the footnotes.
+    blocks: Vec<usize>,
+    /// Where they are in `text`.
+    footnotes: Vec<Range<usize>>,
+    /// Whether something refers to one. The view puts those together in one last row.
+    footnotes_shown: bool,
 }
 
 impl ViewText {
     pub fn of(source: &str) -> Self {
+        let Some(root) = parse(source) else {
+            return Self {
+                text: source.into(),
+                blocks: vec![0],
+                ..Self::default()
+            };
+        };
+        let (headings, links) = (headings_in(source, &root), links_in(source, &root));
         let mut text = String::with_capacity(source.len());
         let mut rewritten = Vec::new();
         let mut copied = 0;
-        for edit in edits(source) {
+        for edit in edits(source, &root, &headings, &links) {
             text += &source[copied..edit.range.start];
             let start = text.len();
             text += &edit.with;
@@ -103,7 +131,48 @@ impl ViewText {
             rewritten.push((edit.range, start..text.len()));
         }
         text += &source[copied..];
-        Self { text, rewritten }
+        let mut view = Self {
+            text,
+            rewritten,
+            headings,
+            links,
+            ..Self::default()
+        };
+        view.find_rows(&root, true);
+        view
+    }
+
+    fn find_rows(&mut self, node: &Node, top: bool) {
+        for child in node.children().into_iter().flatten() {
+            let Some(range) = range(child) else {
+                continue;
+            };
+            let range = self.from_source(range.start)..self.from_source(range.end);
+            if matches!(child, Node::FootnoteDefinition(_)) {
+                self.footnotes.push(range);
+                continue;
+            }
+            self.footnotes_shown |= matches!(child, Node::FootnoteReference(_));
+            if top {
+                self.blocks.push(range.start);
+            }
+            self.find_rows(child, false);
+        }
+    }
+
+    /// How many rows the view has.
+    pub fn row_count(&self) -> usize {
+        self.blocks.len() + usize::from(self.footnotes_shown)
+    }
+
+    /// The row of the view that shows what is at `offset` of `text`, and where that row starts.
+    pub fn row_at(&self, offset: usize) -> Option<(usize, usize)> {
+        if self.footnotes.iter().any(|note| note.contains(&offset)) {
+            return self.footnotes_shown.then_some((self.blocks.len(), 0));
+        }
+        let row = self.blocks.partition_point(|start| *start <= offset);
+        let row = row.checked_sub(1)?;
+        Some((row, self.blocks[row]))
     }
 
     /// Where the text at `offset` of the source is in `text`. For what was rewritten, where that
@@ -151,19 +220,30 @@ impl Edit {
 }
 
 /// In the order of the source, none within another.
-fn edits(source: &str) -> Vec<Edit> {
+fn edits(source: &str, root: &Node, headings: &[Heading], links: &[Link]) -> Vec<Edit> {
     let mut edits = Vec::new();
-    // The parser panics on some texts (https://github.com/wooorm/markdown-rs/issues/275). The view
-    // shows those as plain text.
-    let Ok(Some(root)) = panic::catch_unwind(|| parse(source)) else {
-        return edits;
-    };
     let quotes = "`".repeat(longest_run(source, '`') + 1);
-    math_edits(source, &root, &quotes, &mut edits);
+    math_edits(source, root, &quotes, &mut edits);
+    let names = links
+        .iter()
+        .filter(|link| matches!(link.to, Destination::Name { .. }));
+    for Link { range, to } in names {
+        edits.retain(|math| math.range.end <= range.start || range.end <= math.range.start);
+        edits.push(Edit::new(
+            range.clone(),
+            as_standard(&source[range.clone()], to),
+        ));
+    }
+    let signs = "$".repeat(longest_run(source, '$') + 1);
+    for (ix, heading) in headings.iter().enumerate() {
+        let end = heading.text_end;
+        let mark = format!(" {signs}{HEADING_MARK}{ix}{signs}");
+        edits.push(Edit::new(end..end, mark));
+    }
     for block in root.children().into_iter().flatten() {
         callout_edits(source, block, &mut edits);
     }
-    // Stable: math at the end of a title ends before the title does.
+    // Stable: math at the end of a title or heading ends before that does.
     edits.sort_by_key(|edit| edit.range.start);
     edits
 }
@@ -193,21 +273,6 @@ fn math_edits(source: &str, node: &Node, quotes: &str, edits: &mut Vec<Edit>) {
     for child in node.children().into_iter().flatten() {
         math_edits(source, child, quotes, edits);
     }
-}
-
-/// Reads `source` as the view does.
-fn parse(source: &str) -> Option<Node> {
-    let options = ParseOptions {
-        constructs: Constructs {
-            math_flow: true,
-            math_text: true,
-            html_flow: false,
-            html_text: false,
-            ..Constructs::gfm()
-        },
-        ..ParseOptions::gfm()
-    };
-    markdown::to_mdast(source, &options).ok()
 }
 
 /// Those of `block` when it is a callout.

@@ -58,7 +58,7 @@ impl Query {
 
 /// `text` without the difference between upper and lower case, nor that between a composed letter
 /// and its parts, as in the Hangul of file names on macOS.
-fn comparable(text: &str) -> String {
+pub(crate) fn comparable(text: &str) -> String {
     NFC.normalize(text).to_lowercase()
 }
 
