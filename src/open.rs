@@ -11,8 +11,9 @@ use gpui_kit::*;
 use markcenter::language::tr;
 use markcenter::layout::Opened;
 use markcenter::vault::{Entry, Vault};
+use markcenter::view_text::ViewText;
 
-use crate::Markcenter;
+use crate::{Markcenter, media};
 
 /// How far the tree of the open Vault is.
 pub enum Listing {
@@ -24,7 +25,11 @@ pub enum Listing {
 /// What the middle of the window shows.
 pub enum Content {
     Nothing,
-    Document(Entity<TextViewState>),
+    Document {
+        text: Entity<TextViewState>,
+        /// As `Entry::path` is.
+        path: String,
+    },
     /// No UTF-8 or too long.
     NoText,
     Failed(io::Error),
@@ -119,14 +124,21 @@ impl Markcenter {
         };
         opened.document = Some(path.clone());
         let vault = Vault::local(&opened.vault);
-        let text = cx.background_spawn(async move { vault.read(&path) });
+        let text = cx.background_spawn({
+            let path = path.clone();
+            async move { Ok(vault.read(&path)?.map(|text| ViewText::of(&text))) }
+        });
         self.reading = cx.spawn(async move |this, cx| {
             let text = text.await;
             // Fails only once the window is gone.
             let _ = this.update(cx, |this, cx| {
                 this.content = match text {
-                    Ok(Some(text)) => {
-                        Content::Document(cx.new(|cx| TextViewState::markdown(&text, cx)))
+                    Ok(Some(view)) => {
+                        media::refresh_images(cx);
+                        Content::Document {
+                            text: cx.new(|cx| TextViewState::markdown(&view.text, cx)),
+                            path,
+                        }
                     }
                     Ok(None) => Content::NoText,
                     Err(error) => Content::Failed(error),
@@ -195,7 +207,7 @@ impl Markcenter {
     }
 }
 
-fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {
+pub fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {
     window.push_notification(Notification::error(error.to_string()).title(title), cx);
 }
 

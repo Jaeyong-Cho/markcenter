@@ -87,7 +87,8 @@ impl Entry {
     }
 }
 
-fn is_document(file: &Path) -> bool {
+/// Whether the name of `file` is one of a Document.
+pub fn is_document(file: &Path) -> bool {
     file.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
     })
