@@ -95,10 +95,14 @@ jobs:
       # `cargo build` would compile GPUI again without the dev-dependency features.
       - run: cargo test --release --locked
       - if: runner.os == 'Windows'
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" assets\markcenter.iss'
+      - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: markcenter-windows
-          path: target/release/markcenter.exe
+          path: |
+            target/release/markcenter.exe
+            target/release/markcenter-windows-x64-setup.exe
           if-no-files-found: error
       - if: runner.os == 'macOS'
         run: scripts/bundle-macos.sh target
