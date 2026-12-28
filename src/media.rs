@@ -13,7 +13,6 @@ use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 use gpui_kit::*;
 use markcenter::language::tr;
 use markcenter::target::Target;
-use markcenter::vault;
 use smol::io::AsyncReadExt as _;
 use smol::process::Command;
 
@@ -22,15 +21,13 @@ use crate::open::notify;
 /// The most that GPUI takes for an image.
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Opens what the `url` written in `document` leads to in its own app.
-pub fn open_link(vault: &Path, document: &str, url: &str, window: &mut Window, cx: &mut App) {
-    let opened = match Target::of(document, url) {
+/// Opens the `target` of a link, which is no Document, in its own app.
+pub fn open_target(vault: &Path, target: Target, window: &mut Window, cx: &mut App) {
+    let opened = match target {
         Target::Web(url) => {
             cx.open_url(&url);
             Ok(())
         }
-        // Links between Documents are not followed yet.
-        Target::InVault(path) if vault::is_document(Path::new(&path)) => Ok(()),
         Target::InVault(path) => {
             let file = vault.join(path);
             // The system reports no failure.
@@ -39,13 +36,13 @@ pub fn open_link(vault: &Path, document: &str, url: &str, window: &mut Window, c
         Target::OutOfReach => Err(out_of_reach()),
     };
     if let Err(error) = opened {
-        notify(
-            tr("The link was not opened.", "링크를 열지 못했습니다."),
-            &error,
-            window,
-            cx,
-        );
+        not_opened(&error, window, cx);
     }
+}
+
+pub fn not_opened(error: &io::Error, window: &mut Window, cx: &mut App) {
+    let title = tr("The link was not opened.", "링크를 열지 못했습니다.");
+    notify(title, error, window, cx);
 }
 
 fn out_of_reach() -> io::Error {

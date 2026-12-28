@@ -3,7 +3,6 @@
 use std::io;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui_kit::component::{
     WindowExt as _,
@@ -14,9 +13,11 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use markcenter::language::tr;
 use markcenter::layout::Opened;
+use markcenter::link::Documents;
 use markcenter::vault::{Entry, Vault};
 use markcenter::view_text::ViewText;
 
+use crate::navigate::{Navigation, Position};
 use crate::{Markcenter, media};
 
 /// How far the tree of the open Vault is.
@@ -33,6 +34,8 @@ pub enum Content {
         text: Entity<TextViewState>,
         /// As `Entry::path` is.
         path: String,
+        /// What `text` was given.
+        view: ViewText,
     },
     /// No UTF-8 or too long.
     NoText,
@@ -70,6 +73,7 @@ impl Markcenter {
     fn close_vault(&mut self, cx: &mut Context<Self>) {
         self.layout.opened = None;
         self.content = Content::Nothing;
+        self.navigation = Navigation::default();
         self.reading = Task::ready(());
         self.listing = Listing::Loading;
         self.walk = Task::ready(());
@@ -92,18 +96,25 @@ impl Markcenter {
         if let Some(document) = document {
             self.open_document(document, cx);
         }
-        let entries = cx.background_spawn(async move { Vault::local(folder).entries() });
+        let entries = cx.background_spawn(async move {
+            let entries = Vault::local(folder).entries()?;
+            let documents = entries.iter().filter(|entry| !entry.folder);
+            let documents = Documents::new(documents.map(|entry| entry.path.clone()).collect());
+            Ok((entries, documents))
+        });
         self.walk = cx.spawn(async move |this, cx| {
             let entries = entries.await;
             // Fails only once the window is gone.
             let _ = this.update(cx, |this, cx| {
                 this.listing = match entries {
-                    Ok(entries) => {
+                    Ok((entries, documents)) => {
                         this.fill_tree(entries, cx);
+                        this.navigation.set_documents(documents);
                         Listing::Listed
                     }
                     Err(error) => Listing::Failed(error),
                 };
+                this.settle(cx);
                 cx.notify();
             });
         });
@@ -124,20 +135,22 @@ impl Markcenter {
     /// text.
     pub fn open_found(&mut self, path: String, at: Option<usize>, cx: &mut Context<Self>) {
         let item = SharedString::new(&*path);
-        self.open_document_at(path, at, cx);
+        self.visit(path, at.map_or(Position::Top, Position::Source), cx);
         self.tree.update(cx, |tree, cx| select(tree, &item, cx));
     }
 
     /// Opens the Document at `path` in the open Vault. The one before stays until it is read.
     pub fn open_document(&mut self, path: String, cx: &mut Context<Self>) {
-        self.open_document_at(path, None, cx);
+        self.visit(path, Position::Top, cx);
     }
 
-    fn open_document_at(&mut self, path: String, at: Option<usize>, cx: &mut Context<Self>) {
+    /// Reads the Document at `path`. Where to go in it is set before, in `navigation`.
+    pub fn read_document(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(opened) = &mut self.layout.opened else {
             return;
         };
         opened.document = Some(path.clone());
+        self.navigation.start_reading();
         let vault = Vault::local(&opened.vault);
         let text = cx.background_spawn({
             let path = path.clone();
@@ -150,15 +163,16 @@ impl Markcenter {
                 this.content = match text {
                     Ok(Some(view)) => {
                         media::refresh_images(cx);
-                        let text = cx.new(|cx| TextViewState::markdown(&view.text, cx));
-                        if let Some(at) = at {
-                            scroll_to_source(&text, &view, at, cx);
-                        }
-                        Content::Document { text, path }
+                        let text = this.navigation.end_reading(&view.text, cx);
+                        Content::Document { text, path, view }
                     }
                     Ok(None) => Content::NoText,
                     Err(error) => Content::Failed(error),
                 };
+                if !matches!(this.content, Content::Document { .. }) {
+                    this.navigation.fail_reading();
+                }
+                this.settle(cx);
                 cx.notify();
             });
         });
@@ -224,40 +238,9 @@ impl Markcenter {
 }
 
 /// Selects the Document at `path` in the tree, and shows it there.
-fn select(tree: &mut TreeState, path: &SharedString, cx: &mut Context<TreeState>) {
+pub fn select(tree: &mut TreeState, path: &SharedString, cx: &mut Context<TreeState>) {
     tree.reveal_item(path, ScrollStrategy::Center, cx);
     tree.set_selected_index(tree.index_of(path), cx);
-}
-
-/// Scrolls the `text` that shows the `view` to what is rendered from the offset `at` of the source,
-/// or else from what follows it.
-fn scroll_to_source(text: &Entity<TextViewState>, view: &ViewText, at: usize, cx: &mut App) {
-    let at = view.from_source(at);
-    let text = text.clone();
-    cx.spawn(async move |cx| {
-        // A long text is parsed in the background.
-        while text.read_with(cx, |text, _| text.is_parsing()) {
-            cx.background_executor()
-                .timer(Duration::from_millis(10))
-                .await;
-        }
-        text.update(cx, |text, cx| {
-            let rendered = text.rendered_text();
-            let source = rendered.source();
-            let line = source.get(at..).and_then(|rest| rest.lines().next());
-            let line_end = at + line.map_or(0, str::len);
-            let rendered_at = [at..line_end, at..source.len()]
-                .into_iter()
-                .find_map(|range| Some(rendered.range_for_source(range)?.start))
-                // The last lines may render nothing, as the definitions of links do.
-                .or_else(|| Some(rendered.range_for_source(0..at)?.end));
-            if let Some(at) = rendered_at {
-                // Fails only for what is not in the rendered text.
-                let _ = text.reveal_range(at..at, cx);
-            }
-        });
-    })
-    .detach();
 }
 
 pub fn notify(title: &'static str, error: &io::Error, window: &mut Window, cx: &mut App) {

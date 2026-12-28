@@ -1,14 +1,14 @@
 //! The text a Document is shown as, and where its source is in it.
 
-use markcenter::view_text::ViewText;
+use markcenter::view_text::{ViewText, heading_marked};
 
 fn shown(source: &str) -> String {
     ViewText::of(source).text
 }
 
 #[test]
-fn text_without_callouts_and_math_is_shown_as_written() {
-    let source = "# 제목\r\n\r\n> quote\n\n[!note]\n\n- [ ] a\n";
+fn other_text_is_shown_as_written() {
+    let source = "제목\r\n\r\n> quote\n\n[!note]\n\n- [ ] a\n";
 
     assert_eq!(shown(source), source);
 }
@@ -123,4 +123,98 @@ fn a_position_in_rewritten_text_is_where_that_starts() {
     // The mark of the heading stands for the space before the title.
     let mark = view.text.find("####").unwrap();
     assert_eq!(view.to_source(mark), source.find(" 제목").unwrap());
+}
+
+#[test]
+fn a_name_in_brackets_is_a_standard_link() {
+    assert_eq!(shown("a [[b]] c\n"), "a [b](markcenter:b) c\n");
+    assert_eq!(shown("[[b|*c* d]]\n"), "[*c* d](markcenter:b)\n");
+    assert_eq!(shown("[[a/b_c]]\n"), "[a\\/b\\_c](markcenter:a%2Fb%5Fc)\n");
+    assert_eq!(
+        shown("[[b#c d]] [[#c]]\n"),
+        "[b \\> c d](markcenter:b%23c%20d) [c](markcenter:%23c)\n"
+    );
+    assert_eq!(
+        shown("| [[b\\|c]] |\n|-|\n"),
+        "| [c](markcenter:b) |\n|-|\n"
+    );
+    assert_eq!(
+        shown("> [!tip] [[a]]\n"),
+        "> [!tip-titled]\n> #### [a](markcenter:a) #\n"
+    );
+    // Math in one stays in it.
+    assert_eq!(shown("[[b|$x$]] $y$\n"), "[$x$](markcenter:b) `$y$`\n");
+    assert_eq!(shown("`[[b]]` [c](d.md)\n"), "`[[b]]` [c](d.md)\n");
+}
+
+#[test]
+fn a_heading_has_a_mark_that_tells_which_it_is() {
+    let shown = shown("# 가 #\n\n나 $x$\n===\n\n> - # 다\n");
+    assert_eq!(
+        shown,
+        "# 가 $$markcenter-heading:0$$ #\n\n나 `$x$` $$markcenter-heading:1$$\n===\n\n> - # 다 $$markcenter-heading:2$$\n"
+    );
+    assert_eq!(heading_marked("markcenter-heading:2"), Some(2));
+    assert_eq!(heading_marked("x"), None);
+    // No text, nothing to go to.
+    assert_eq!(self::shown("#\n"), "#\n");
+    // Signs of its own do not end up in the mark.
+    assert_eq!(
+        self::shown("# $$ 5\n"),
+        "# $$ 5 $$$markcenter-heading:0$$$\n"
+    );
+}
+
+#[test]
+fn the_links_and_headings_are_those_of_the_source() {
+    let source = "# 가\n\n[[나]] [다](라.md)\n";
+    let view = ViewText::of(source);
+    let headings: Vec<_> = view.headings.iter().map(|h| (&*h.text, h.at)).collect();
+    assert_eq!(headings, [("가", 0)]);
+    let links: Vec<_> = view
+        .links
+        .iter()
+        .map(|l| &source[l.range.clone()])
+        .collect();
+    assert_eq!(links, ["[[나]]", "[다](라.md)"]);
+}
+
+/// The view makes a row of each block. Where to scroll to is told by them.
+#[test]
+fn the_rows_are_those_of_the_view() {
+    use gpui_kit::base::text::editor_host::parse_markdown;
+    use gpui_kit::component::text::MarkdownExtensions;
+
+    for source in [
+        "",
+        "a",
+        "# a\n\nb [[c]]\n\n- d\n- e\n\n---\n\n```\nf\n```\n",
+        "a[^1] b[^2]\n\n[^1]: c\n\nd\n\n[^2]: e\n\n    f\n\ng\n",
+        "> a[^1]\n>\n> [^1]: b\n\nc\n",
+        "[a]\n\n[a]: b.md\n\nc\n",
+        "<div>\n\na\n\n</div>\n",
+        "---\na: b\n---\n\nc\n",
+        "| a |\n|---|\n| b |\n\n$$\nc\n$$\n",
+        "> [!tip] a\nb\n\n> c\n",
+        "[^1]: a\n",
+    ] {
+        let view = ViewText::of(source);
+        let blocks = parse_markdown(
+            &view.text,
+            std::sync::Arc::new(MarkdownExtensions::default().raw_html(false)),
+        )
+        .unwrap();
+        assert_eq!(view.row_count(), blocks.len(), "{source}");
+        for (row, block) in blocks.iter().enumerate() {
+            if let Some(span) = block.span() {
+                assert_eq!(view.row_at(span.start), Some((row, span.start)), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_footnote_is_in_the_last_row() {
+    let view = ViewText::of("[^1]: a\n\nb[^1]\n\nc\n");
+    assert_eq!(view.row_at(2), Some((2, 0)));
 }

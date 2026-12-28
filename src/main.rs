@@ -4,6 +4,7 @@
 mod callout;
 mod finder;
 mod media;
+mod navigate;
 mod open;
 mod panel;
 mod sidebar;
@@ -30,6 +31,7 @@ use markcenter::layout::{Layout, WindowSize};
 use markcenter::vault_list::VaultList;
 
 use finder::FindBy;
+use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
 use panel::ResizeDrag;
 use update_button::Update;
@@ -50,6 +52,7 @@ struct Markcenter {
     tree: Entity<TreeState>,
     listing: Listing,
     content: Content,
+    navigation: Navigation,
     /// Replacing one of these stops it.
     walk: Task<()>,
     reading: Task<()>,
@@ -108,6 +111,7 @@ impl Markcenter {
             tree,
             listing: Listing::Loading,
             content: Content::Nothing,
+            navigation: Navigation::default(),
             walk: Task::ready(()),
             reading: Task::ready(()),
             update: Update::None,
@@ -139,22 +143,24 @@ impl Markcenter {
     /// The open Document, or why there is none.
     fn content(&self, cx: &Context<Self>) -> Div {
         let message = match &self.content {
-            Content::Document { text, path } => {
+            Content::Document { text, path, .. } => {
                 // There is one as long as a Document is open.
                 let vault = self.opened_vault().unwrap_or(Path::new("")).to_owned();
                 let place = (vault, path.clone());
-                let (vault, document) = place.clone();
+                let app = cx.weak_entity();
                 return div().flex_1().min_h_0().child(
                     TextView::new(text)
                         .scrollable(true)
                         // Keeps text such as `<name>` visible.
-                        .markdown_extensions(callout::surfaces(
-                            MarkdownExtensions::default().raw_html(false),
-                        ))
+                        .markdown_extensions(
+                            callout::surfaces(MarkdownExtensions::default().raw_html(false))
+                                .plugin(HeadingLink(app.clone())),
+                        )
                         .image_source(move |url| media::image(&place.0, &place.1, url))
                         .on_link_click(move |url, event, window, cx| {
                             if !event.is_right_click() {
-                                media::open_link(&vault, &document, url, window, cx);
+                                // Fails only once the window is gone.
+                                let _ = app.update(cx, |app, cx| app.follow_link(url, window, cx));
                             }
                         })
                         .px_8()
@@ -287,6 +293,7 @@ impl Render for Markcenter {
                         cx.notify();
                     })),
             )
+            .child(self.history_buttons(cx))
             .child(
                 Button::new("language")
                     .occlude()
@@ -402,6 +409,7 @@ fn main() {
                 let (by_name, by_text) = (open_finder(FindBy::Name), open_finder(FindBy::Text));
                 cx.on_action(move |_: &FindByName, cx| by_name(cx));
                 cx.on_action(move |_: &FindByText, cx| by_text(cx));
+                navigate::bind_keys(&app, cx);
                 app
             })
             .detach_and_log_err(cx);
