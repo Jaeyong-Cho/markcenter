@@ -1,5 +1,9 @@
+pub mod heading;
+pub mod history;
 pub mod language;
 pub mod layout;
+pub mod link;
+mod parse;
 pub mod search;
 pub mod target;
 pub mod update;
