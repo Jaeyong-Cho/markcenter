@@ -1,0 +1,141 @@
+name: CI
+
+# The build takes up to 25 minutes, so it runs only for `release`. Run
+# `cargo test --release --locked` locally before merging into `develop`.
+# To release: raise the version in Cargo.toml on `develop`, then
+# `git push origin develop:release`.
+on:
+  push:
+    branches: [develop, release]
+  pull_request:
+  workflow_dispatch: # a Windows and Linux build of any branch, e.g. for a Windows exe
+
+permissions:
+  contents: read
+
+# A newer push replaces the run for the same branch or PR, except on `release`,
+# where a run may be half way through publishing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
+
+jobs:
+  tickets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the check reads the commit history
+      - run: scripts/ticket-gate.sh history
+      # Fail here rather than after the long build.
+      - if: github.ref == 'refs/heads/release'
+        run: scripts/release-check.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # A branch reads the caches of its own and of `develop`, not those of `release`. So `develop`
+  # keeps one for the work branches, compiled only when the dependencies changed.
+  cache:
+    needs: tickets
+    if: github.ref == 'refs/heads/develop'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install # the version named in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          shared-key: release-tests
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        run: | # GPUI's libraries
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libfreetype-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo test --release --locked --no-run
+
+  build:
+    needs: tickets
+    if: >-
+      github.ref == 'refs/heads/release' || github.base_ref == 'release' ||
+      github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Ubuntu the runners offer, for a binary that runs on older glibc.
+        # A work branch leaves out macOS: its runners are scarce, and the tests run on a Mac
+        # before a merge.
+        os: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/release'
+          && '["windows-latest", "ubuntu-22.04"]'
+          || '["macos-latest", "windows-latest", "ubuntu-22.04"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install # the version named in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Shared with the job `cache` and the workflows of work branches. A cache is not saved
+          # again on an exact hit, so change this key when the cargo command below starts
+          # building something else.
+          shared-key: release-tests
+      - if: runner.os == 'macOS'
+        run: brew install task # for the tests of the ticket gate
+      - if: runner.os == 'Linux'
+        run: | # GPUI's libraries, and `task` for the tests of the ticket gate
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libfreetype-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev taskwarrior
+      # One compile: this also builds the app uploaded below. A separate
+      # `cargo build` would compile GPUI again without the dev-dependency features.
+      - run: cargo test --release --locked
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: markcenter-windows
+          path: target/release/markcenter.exe
+          if-no-files-found: error
+      - if: runner.os == 'macOS'
+        run: scripts/bundle-macos.sh target
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: markcenter-macos
+          path: target/markcenter-macos-arm64.dmg
+          if-no-files-found: error
+      - if: runner.os == 'Linux'
+        run: |
+          tar -czf target/markcenter-linux-x64.tar.gz \
+            -C "$PWD/target/release" markcenter -C "$PWD/assets" markcenter.desktop icon.svg
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: markcenter-linux
+          path: target/markcenter-linux-x64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # release-check compares with develop
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          version=$(scripts/release-check.sh)
+          mv dist/markcenter.exe dist/markcenter-windows-x64.exe
+          gh release create "v$version" dist/* --target "$GITHUB_SHA" --title "v$version" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>markcenter</title>
+  <!-- A tile, with a light edge that keeps it visible on dark backgrounds -->
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="#3a3a3c" stroke="#faf9f5" stroke-width="30"/>
+  <!-- Markdown's M and arrow -->
+  <path fill="#faf9f5" d="M200 704 V320 H300 L400 448 L500 320 H600 V704 H500 V472 L400 600 L300 472 V704Z" transform="translate(-30 0)"/>
+  <path fill="#faf9f5" d="M700 320 H790 V520 H880 L745 704 L610 520 H700Z" transform="translate(5 0)"/>
+</svg>

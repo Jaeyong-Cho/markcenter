@@ -1,0 +1,43 @@
+## Agent skills
+
+### Issue tracker
+
+Specs and tickets live in Taskwarrior under the project `markcenter`. Triage labels are tags. See `docs/agents/issue-tracker.md`.
+
+## Rules
+
+Every task has a ticket, including small fixes and CI changes. The checks are in `scripts/ticket-gate.sh`.
+
+| Rule | Enforced by |
+| --- | --- |
+| Check the open tickets before starting a task | `SessionStart` hook prints them. Matching the task to an existing ticket is your judgment. |
+| Start the matching ticket, or create one and start it, before working | `PreToolUse` hook refuses edits while no ticket is started. `.githooks/commit-msg` and the CI job `tickets` require a `Ticket: <uuid>` trailer. |
+| Close the ticket when its work is finished | `Stop` hook asks when a committed ticket is still started. |
+| Close it with its result attached: `scripts/ticket-gate.sh finish <uuid> "<outcome>" <file>...` | `PreToolUse` hook refuses `task <uuid> done`. `finish` refuses a ticket whose commits change `src/` when no file is attached. Whether the file shows the result is your judgment. |
+| A spec depends on every ticket of its feature: `modify depends:<ticket>` on the spec | `scripts/ticket-gate.sh list` (SessionStart) warns about an open spec that misses one. |
+| Work in a worktree of your own: `git worktree add .claude/worktrees/<name> -b feat/<name> develop` (or `fix/`, `refactor/`, `perf/`, `test/`, `docs/`, `chore/`, `ci/`). The main checkout stays on `develop` and only merges. | `PreToolUse` hook refuses edits in the main checkout. `.githooks/commit-msg` refuses commits there and on other branches. |
+| Build in the worktree's own `target`, with `--release`. It starts with the compiled dependencies of the main checkout. | `.githooks/post-checkout` copies them. `PreToolUse` hook refuses the target directory of another checkout. |
+| Merge the work branch into `develop` from the main checkout, after `cargo test --release --locked` passes. | Your judgment: CI does not build `develop`. |
+| Its worktree and branch go once merged. | `.githooks/post-merge` removes a clean, merged one. |
+| A workflow of a work branch that compiles the app uses `Swatinem/rust-cache@v2` with `shared-key: release-tests`, as in `ci.yml`. | Your judgment. The CI job `cache` keeps that cache on `develop`. |
+| Release with `git push origin develop:release`, after raising the version in `Cargo.toml`. | CI `scripts/release-check.sh` refuses commits outside `develop` and versions already released. |
+
+## Checking the screen
+
+The feature `driver` lets a script click, drag, type and take screenshots in the real window, in the background:
+
+```sh
+cargo build --release --features driver
+HOME=<scratch dir> GPUI_KIT_DRIVER=stdin target/release/markcenter <<'END'
+resize 1200 700
+click "label:Hide the left panel"
+drag 961 300 to 900 300
+wait 300
+screenshot <dir>/screen.png
+quit
+END
+```
+
+- Each command prints a line of JSON. `find role:button` lists what can be clicked, by the labels of the current language. All commands are in the documentation of `gpui_kit::driver`.
+- On macOS and Linux `HOME` keeps the run away from your own settings, which `quit` saves. On macOS, the arguments `-AppleLanguages '(ko-KR)'` set the system language.
+- Never publish a build with this feature: any program of the user could control it. CI builds without it. Build again without it before you hand out the binary or run `scripts/bundle-macos.sh`.

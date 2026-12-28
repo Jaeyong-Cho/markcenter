@@ -1,0 +1,25 @@
+[package]
+name = "markcenter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# Lets another process of the user control the window, to check the screen (see AGENTS.md). Never
+# enable it in a build that is published.
+driver = ["gpui-kit/driver-in-release"]
+
+[dependencies]
+# Pinned (ADR 0001). Cargo.lock holds the transitive GPUI crates; CI builds with --locked.
+gpui-kit = { version = "=1.1.0", features = ["syntect"] }
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "0.3"
+toml = "1"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+tempfile = "3"
