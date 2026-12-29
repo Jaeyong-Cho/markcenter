@@ -95,7 +95,7 @@ impl OpenDocument {
 }
 
 impl Markcenter {
-    /// Saves, then goes where the Link leads that the editor shows at `position` in the window.
+    /// Goes where the Link leads that the editor shows at `position` in the window.
     pub fn follow_link_in_source(
         &mut self,
         position: Point<Pixels>,
@@ -111,7 +111,6 @@ impl Markcenter {
         let editor = editor.read(cx);
         let (offset, _) = editor.index_for_mouse_position(position);
         let source = editor.value();
-        self.save(cx);
         let to = cx.background_spawn(async move { link_at(&source, offset) });
         cx.spawn_in(window, async move |this, cx| {
             let Some(to) = to.await else {

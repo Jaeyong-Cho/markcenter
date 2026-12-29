@@ -102,10 +102,10 @@ impl Markcenter {
                         let path = path.clone();
                         let restart = move |cx: &mut App| {
                             cx.set_restart_path(path.clone());
-                            // Quits as `Quit` does, so what `on_app_quit` saves is saved here too.
+                            // Quits as `Quit` does, so what `on_app_quit` keeps is kept here too.
                             cx.restart();
                         };
-                        this.save_and_quit(restart, window, cx);
+                        this.keep_and_quit(restart, window, cx);
                     }))
             }
         };
