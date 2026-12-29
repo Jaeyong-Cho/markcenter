@@ -215,10 +215,19 @@ impl Vault {
         }
         let new = self.folder.join(path);
         // Both fail when something has the name, by the rules of the disk.
-        if folder {
-            fs::create_dir(&new)?;
+        let result = if folder {
+            fs::create_dir(&new)
         } else {
-            File::create_new(&new)?;
+            File::create_new(&new).map(drop)
+        };
+        if let Err(error) = result {
+            // What Windows says of a new file where a folder has the name.
+            let denied = error.kind() == io::ErrorKind::PermissionDenied;
+            return Err(if denied && new.symlink_metadata().is_ok() {
+                CreateError::Exists
+            } else {
+                error.into()
+            });
         }
         created.push(new);
         // Only now, since the rules of git tell files from folders.
