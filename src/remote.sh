@@ -62,20 +62,24 @@ else
     }
 fi
 
-# Tells for each repository of the file with the rules that are not in it. In a worktree, `.git` is
-# a file that names another folder.
-excludes() {
+# Tells for each repository of its index, and of the file with the rules that are not in it. In a
+# worktree, `.git` is a file that names another folder.
+outside() {
     for repository do
-        printf '//x%s|\n' "$repository"
         git=$repository/.git
         if [ -f "$git" ]; then
             IFS= read -r git <"$git"
             git=${git#gitdir: }
             case $git in /*) ;; *) git=$repository/$git ;; esac
+        fi
+        printf '//i%s|\n' "$repository"
+        each "$git/index"
+        if [ -f "$repository/.git" ]; then
             if IFS= read -r common <"$git/commondir"; then
                 case $common in /*) git=$common ;; *) git=$git/$common ;; esac
             fi
         fi
+        printf '//x%s|\n' "$repository"
         each "$git/info/exclude"
     done
 }
@@ -163,10 +167,12 @@ commit_new() {
     mv -f "$new" "$file" || return 48
 }
 
-# Removes what a save leaves, and returns its status $1.
+# Removes what a save leaves, and returns its status $1. One of another program than these functions
+# says that it could not write.
 end() {
     rm -f "$new" "$old"
-    return "$1"
+    case $1 in 0 | 4[4-9] | 5[0-5]) return "$1" ;; esac
+    return 48
 }
 
 # Removes what the save $2 of the file $1 left when it was cut off.

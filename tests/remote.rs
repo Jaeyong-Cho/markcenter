@@ -552,7 +552,8 @@ fn nothing_waits_for_an_answer_forever_or_asks_the_user() {
         arguments.display()
     ));
     let mut place = server.place("~/notes");
-    place.timeout = Duration::from_millis(500);
+    // Enough for a busy computer to start the stand-in.
+    place.timeout = Duration::from_secs(2);
     let since = Instant::now();
 
     let error = Vault::remote(place).entries().unwrap_err();

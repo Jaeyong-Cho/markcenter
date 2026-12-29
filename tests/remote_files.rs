@@ -600,6 +600,42 @@ fn a_move_without_an_answer_is_found_out_once_connected() {
     }
 }
 
+/// As when the disk of this computer is full.
+#[test]
+fn a_move_whose_copies_cannot_follow_is_done_all_the_same() {
+    let server = Server::new("");
+    server.write("notes/a.md", "a");
+    server.write("notes/b.md", "[[a]]");
+    let copies = server.path("copies");
+    let drafts = Drafts::new(server.path("drafts"));
+    let journal = Journal::new(server.path("moves"));
+    server.vault("~/notes").entries().unwrap();
+    // The other Machine is done with the rename when it removes what that took.
+    let lock = format!("chmod a-w '{0}' '{0}'/*", copies.display());
+    wrap(&server, "rm", "", &lock);
+    let vault = server.vault("~/notes");
+    let document = Document::open(vault.clone(), "a.md".into(), drafts.clone());
+    let document = document.unwrap().unwrap();
+    document.set_source("mine");
+    document.keep().unwrap();
+    let mut plan = Plan::new(&vault, &drafts, "a.md", "old.md").unwrap();
+
+    let moved = plan.carry_out(&vault, &drafts, &journal);
+
+    let unlock = |path: &std::path::Path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    unlock(&copies);
+    for folder in fs::read_dir(&copies).unwrap() {
+        unlock(&folder.unwrap().path());
+    }
+    moved.unwrap();
+    assert_eq!(names(&server, "notes"), ["b.md", "old.md"]);
+    assert_eq!(read(&server, "notes/b.md"), "[[old]]");
+    assert_eq!(drafts.documents(&vault.id()).unwrap(), ["old.md"]);
+    assert!(!journal.has(&vault));
+}
+
 /// The plan is made of what the other Machine has now, not of older copies.
 #[test]
 fn a_link_that_was_just_written_there_is_repaired_too() {

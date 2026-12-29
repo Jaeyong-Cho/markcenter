@@ -13,9 +13,7 @@ use crate::language::tr;
 use crate::relink::{Move, moved};
 use crate::remote::Problem;
 use crate::search::comparable;
-use crate::vault::{
-    CreateError, Entry, SaveError, Vault, is_within, temporary_beside, write_through,
-};
+use crate::vault::{CreateError, Entry, SaveError, Vault, is_within, replace_file};
 
 /// What it takes to rename or move a Document or folder so that every Link leads where it led.
 /// Nothing is changed until it is carried out.
@@ -354,15 +352,7 @@ impl Journal {
     /// Notes that the `plan` is being carried out in the `vault`.
     pub fn begin(&self, vault: &Vault, plan: &Plan) -> io::Result<()> {
         fs::create_dir_all(&self.folder)?;
-        let file = self.file(vault);
-        let new = temporary_beside(&file);
-        let kept = write_through(&new, &serde_json::to_string(plan)?)
-            .and_then(|()| fs::rename(&new, &file));
-        if kept.is_err() {
-            // It may not even be there.
-            let _ = fs::remove_file(&new);
-        }
-        kept
+        replace_file(&self.file(vault), &serde_json::to_string(plan)?)
     }
 
     fn end(&self, vault: &Vault) {

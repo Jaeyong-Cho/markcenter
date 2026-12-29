@@ -47,6 +47,8 @@ on_each_machine! {
     a_discarded_draft_is_not_kept_again,
     a_draft_that_can_neither_be_saved_nor_kept_says_so,
     saves_at_the_same_time_end_with_the_last_text,
+    a_save_past_the_longest_text_is_no_change_outside,
+    a_document_that_is_only_a_draft_can_be_discarded,
 }
 
 fn local_vault(folder: &Path) -> Vault {
@@ -595,6 +597,90 @@ fn saves_at_the_same_time_end_with_the_last_text(open: Open) {
     });
 
     assert_eq!(folders.read(), "50");
+}
+
+fn a_save_past_the_longest_text_is_no_change_outside(open: Open) {
+    let folders = Folders::on(open, "a");
+    let vault = open(folders.vault.path());
+    let document = self::open(vault.clone(), folders.drafts());
+    let long = "y".repeat(1024 * 1024 + 1);
+    document.set_source(&long);
+    document.save().unwrap();
+    vault.documents().unwrap();
+    assert!(!document.is_changed_outside());
+
+    document.set_source(&(long.clone() + "more"));
+    document.keep().unwrap();
+    assert_eq!(document.find_conflict().unwrap(), None);
+    // Also after a restart.
+    assert_eq!(folders.open().find_conflict().unwrap(), None);
+    document.save().unwrap();
+    assert_eq!(folders.read(), long.clone() + "more");
+
+    document.set_source("mine");
+    folders.write(&(long + "outs"));
+    let theirs = conflict(&document);
+    assert_eq!(theirs, Theirs::NoText);
+}
+
+/// Its file was deleted outside the app.
+fn a_document_that_is_only_a_draft_can_be_discarded(open: Open) {
+    let folders = Folders::on(open, "a");
+    let vault = open(folders.vault.path());
+    let document = self::open(vault.clone(), folders.drafts());
+    document.set_source("mine");
+    document.keep().unwrap();
+    fs::remove_file(folders.file()).unwrap();
+
+    document::delete(&vault, "a.md", &folders.drafts()).unwrap();
+    assert!(folders.drafts().documents(&vault.id()).unwrap().is_empty());
+    document::delete(&vault, "a.md", &folders.drafts()).unwrap_err();
+
+    // It may be back once the folder of the Vault is.
+    document.set_source("again");
+    document.keep().unwrap();
+    fs::remove_dir(folders.vault.path()).unwrap();
+    document::delete(&vault, "a.md", &folders.drafts()).unwrap_err();
+    assert_eq!(folders.drafts().documents(&vault.id()).unwrap(), ["a.md"]);
+    fs::create_dir(folders.vault.path()).unwrap();
+}
+
+#[test]
+fn a_draft_is_found_however_the_folder_was_written() {
+    let folders = Folders::new("a");
+    let written = |end: &str| format!("{}{end}", folders.vault.path().display());
+    let keep = |text: &str| {
+        // As it was kept before the paths were normalized.
+        let draft = Draft {
+            vault: written("/"),
+            document: "a.md".into(),
+            base: "a".into(),
+            text: text.into(),
+            pending: Pending::default(),
+        };
+        folders.drafts().keep(&draft).unwrap();
+    };
+    keep("mine");
+    let vault = Vault::local(written("/"));
+    assert_eq!(vault.id(), Vault::local(written("")).id());
+
+    folders.drafts().adopt(&vault.id()).unwrap();
+
+    assert_eq!(folders.drafts().documents(&vault.id()).unwrap(), ["a.md"]);
+    assert_eq!(folders.open().text(), "mine");
+    assert!(
+        folders
+            .drafts()
+            .documents(&written("/"))
+            .unwrap()
+            .is_empty()
+    );
+
+    // The newer one stays, and the other is not lost.
+    keep("older");
+    folders.drafts().adopt(&vault.id()).unwrap();
+    assert_eq!(folders.open().text(), "mine");
+    assert_eq!(folders.drafts().documents(&written("/")).unwrap(), ["a.md"]);
 }
 
 #[test]

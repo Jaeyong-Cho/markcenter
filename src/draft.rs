@@ -2,11 +2,11 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::vault::{is_within, temporary_beside, write_through};
+use crate::vault::{is_within, normal, replace_file};
 
 /// The folder that holds them, each in a file of its own.
 #[derive(Clone, Debug)]
@@ -76,11 +76,20 @@ impl Drafts {
         vault: &str,
         is_sought: impl Fn(&Draft) -> bool,
     ) -> io::Result<Vec<String>> {
+        let drafts = self.all()?.into_iter();
+        let drafts = drafts.filter(|draft| draft.vault == vault && is_sought(draft));
+        let mut documents: Vec<_> = drafts.map(|draft| draft.document).collect();
+        documents.sort();
+        Ok(documents)
+    }
+
+    /// Those of every Vault.
+    fn all(&self) -> io::Result<Vec<Draft>> {
         let files = match fs::read_dir(&self.folder) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             files => files?,
         };
-        let mut documents = Vec::new();
+        let mut drafts = Vec::new();
         for file in files {
             let file = file?.path();
             // One that is being kept, or was when the app stopped, has another name.
@@ -89,16 +98,28 @@ impl Drafts {
             }
             // One that cannot be read stays where it is.
             let draft = fs::read(file).ok();
-            let draft = draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok());
-            if let Some(draft) = draft
-                && draft.vault == vault
-                && is_sought(&draft)
-            {
-                documents.push(draft.document);
-            }
+            drafts.extend(draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok()));
         }
-        documents.sort();
-        Ok(documents)
+        Ok(drafts)
+    }
+
+    /// Gives the `vault` on this computer the Drafts from when its folder was written in another way,
+    /// as with a `/` at its end. One whose Document has a Draft already stays as it is.
+    pub fn adopt(&self, vault: &str) -> io::Result<()> {
+        for draft in self.all()? {
+            if draft.vault == vault
+                || normal(Path::new(&draft.vault)).to_str() != Some(vault)
+                || self.load(vault, &draft.document)?.is_some()
+            {
+                continue;
+            }
+            self.keep(&Draft {
+                vault: vault.into(),
+                ..draft.clone()
+            })?;
+            self.discard(&draft.vault, &draft.document)?;
+        }
+        Ok(())
     }
 
     /// Those of the `documents` in the item at `path` of the `vault`: that Document itself, or those
@@ -113,14 +134,7 @@ impl Drafts {
     pub fn keep(&self, draft: &Draft) -> io::Result<()> {
         fs::create_dir_all(&self.folder)?;
         let file = self.file(&draft.vault, &draft.document);
-        let new = temporary_beside(&file);
-        let kept = write_through(&new, &serde_json::to_string(draft)?)
-            .and_then(|()| fs::rename(&new, &file));
-        if kept.is_err() {
-            // It may not even be there.
-            let _ = fs::remove_file(&new);
-        }
-        kept
+        replace_file(&file, &serde_json::to_string(draft)?)
     }
 
     pub fn discard(&self, vault: &str, document: &str) -> io::Result<()> {

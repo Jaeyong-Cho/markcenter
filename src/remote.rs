@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,11 +25,12 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::draft::hash;
+use crate::git_index::tracked;
 use crate::language::tr;
 use crate::search::comparable;
 use crate::vault::{
-    CreateError, Entry, MAX_BYTES, SaveError, Stamp, State, check_name, is_document, is_within,
-    listed_among, temporary_beside, write_through,
+    CreateError, Entry, MAX_BYTES, Opened, SaveError, Stamp, State, add_documents, check_name,
+    is_document, is_within, listed_among, lock, replace_file, temporary_beside, without_known,
 };
 
 /// Defines what the requests use, and prints the path of the user's own ignore rules.
@@ -40,6 +41,7 @@ const MISSING: u8 = 44;
 const NOT_A_FILE: u8 = 45;
 const DENIED: u8 = 46;
 const CANNOT_LIST: u8 = 47;
+const NOT_WRITTEN: u8 = 48;
 const CHANGED: u8 = 49;
 const TAKEN: u8 = 50;
 const GONE: u8 = 51;
@@ -66,7 +68,9 @@ pub struct Place {
 pub(crate) struct Remote {
     place: Place,
     /// Locked throughout a request, which can take long.
-    link: Mutex<Link>,
+    connection: Mutex<Connection>,
+    /// As `Vault` has it.
+    opened: Opened,
     /// Never locked for long. `None` until it is loaded.
     kept: Mutex<Option<Kept>>,
     /// Whether the last request reached the other Machine.
@@ -76,15 +80,21 @@ pub(crate) struct Remote {
 }
 
 #[derive(Default)]
-struct Link {
+struct Connection {
     session: Option<Session>,
     rules: RuleFiles,
     /// When it could not be opened last, and why.
     failed: Option<(Instant, Problem)>,
 }
 
-/// The rules of git by the file they are in and the folder they are for.
-type RuleFiles = HashMap<(String, String), (Stamp, Arc<Gitignore>)>;
+/// What was read of git.
+#[derive(Default)]
+struct RuleFiles {
+    /// The rules by the file they are in and the folder they are for.
+    rules: HashMap<(String, String), (Stamp, Arc<Gitignore>)>,
+    /// What a repository tracks, by the file with its index.
+    tracked: HashMap<String, (Stamp, Vec<String>)>,
+}
 
 /// What is known of the other Machine, also while it cannot be reached.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -107,6 +117,9 @@ struct Kept {
 struct Listing {
     folders: Vec<String>,
     files: BTreeMap<String, Stamp>,
+    /// As `State::unlisted` is.
+    #[serde(default)]
+    unlisted: BTreeMap<String, Stamp>,
 }
 
 impl fmt::Debug for Remote {
@@ -124,10 +137,11 @@ impl PartialEq for Remote {
 impl Eq for Remote {}
 
 impl Remote {
-    pub fn new(place: Place) -> Self {
+    pub fn new(place: Place, opened: Opened) -> Self {
         Self {
             place,
-            link: Mutex::default(),
+            connection: Mutex::default(),
+            opened,
             kept: Mutex::default(),
             connected: AtomicBool::new(false),
             reconnected: AtomicBool::new(false),
@@ -204,14 +218,15 @@ impl Remote {
 
     fn save(&self) -> io::Result<()> {
         let kept = self.kept(|kept| serde_json::to_string(kept))?;
-        let file = self.folder().join("kept.json");
-        let new = temporary_beside(&file);
-        let saved = write_through(&new, &kept).and_then(|()| fs::rename(&new, &file));
-        if saved.is_err() {
-            // It may not even be there.
-            let _ = fs::remove_file(&new);
+        replace_file(&self.folder().join("kept.json"), &kept)
+    }
+
+    /// Like `save`, once the other Machine has made a change, which stands all the same. After the next
+    /// start of the app, the copies are fetched again.
+    fn save_if_possible(&self) {
+        if let Err(error) = self.save() {
+            eprintln!("{}: {error}", self.folder().display());
         }
-        saved
     }
 
     /// The Vault as it was last seen.
@@ -232,7 +247,8 @@ impl Remote {
     fn look(&self, session: &mut Session, rules: &mut RuleFiles) -> io::Result<State> {
         self.recover_renames(session)?;
         let known = self.kept(|kept| kept.listing.clone()).unwrap_or_default();
-        let listing = self.list(session, rules, known.folders)?;
+        let mut listing = self.list(session, rules, known.folders)?;
+        listing.unlisted = self.look_beside(session, &listing, known.unlisted)?;
         let before = self.kept(|kept| kept.clone());
         let copied = self.copy_changed(session, &listing);
         let gone = self.kept(|kept| {
@@ -252,10 +268,32 @@ impl Remote {
         copied.map(|()| listing.state())
     }
 
+    /// The Documents that the app opened now or `before` and that the `listing` leaves out.
+    fn look_beside(
+        &self,
+        session: &mut Session,
+        listing: &Listing,
+        before: BTreeMap<String, Stamp>,
+    ) -> io::Result<BTreeMap<String, Stamp>> {
+        let mut paths: BTreeSet<String> = before.into_keys().collect();
+        paths.extend(lock(&self.opened).iter().cloned());
+        paths.retain(|path| !listing.files.contains_key(path));
+        for path in &paths {
+            session.ask(&stamp_of(path));
+        }
+        let mut found = BTreeMap::new();
+        for path in paths {
+            let mut stamp = Vec::new();
+            session.answer(&mut stamp)?;
+            found.extend(stamp_in(&stamp).map(|stamp| (path, stamp)));
+        }
+        Ok(found)
+    }
+
     fn copy_changed(&self, session: &mut Session, listing: &Listing) -> io::Result<()> {
         let changed: Vec<_> = self.kept(|kept| {
             kept.refused.clear();
-            let documents = listing.files.iter();
+            let documents = listing.files.iter().chain(&listing.unlisted);
             let documents = documents.filter(|(path, stamp)| {
                 is_document(Path::new(path)) && kept.copies.get(*path) != Some(stamp)
             });
@@ -372,8 +410,10 @@ impl Remote {
             let listed = match self.look(session, rules) {
                 Ok(state) => listed_among(&state.entries, to),
                 // It is moved all the same, and what is known already says so.
-                Err(error) if Problem::of(&error).is_some() => Some(to.into()),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    eprintln!("{to}: {error}");
+                    Some(to.into())
+                }
             };
             if listed.is_none() {
                 let (status, _) = self.rename_only(session, to, from)?;
@@ -403,7 +443,7 @@ impl Remote {
         if answer.0 == 0 {
             self.follow_rename(from, to);
         }
-        self.save()?;
+        self.save_if_possible();
         Ok(answer)
     }
 
@@ -416,12 +456,11 @@ impl Remote {
                 for folder in listing.folders.iter_mut().filter(|path| within(path)) {
                     *folder = moved(folder).unwrap_or_default();
                 }
-                let files = listing.files.extract_if(.., |path, _| within(path));
-                let files: Vec<_> = files.collect();
-                let files = files.into_iter();
-                listing
-                    .files
-                    .extend(files.filter_map(|(path, stamp)| Some((moved(&path)?, stamp))));
+                for files in [&mut listing.files, &mut listing.unlisted] {
+                    let old: Vec<_> = files.extract_if(.., |path, _| within(path)).collect();
+                    let new = old.into_iter();
+                    files.extend(new.filter_map(|(path, stamp)| Some((moved(&path)?, stamp))));
+                }
             }
             let copies: Vec<_> = kept.copies.extract_if(.., |path, _| within(path)).collect();
             for (path, stamp) in copies {
@@ -449,7 +488,8 @@ impl Remote {
         Ok(())
     }
 
-    /// Deletes the item at `path` for good. The `path` leads to something within the Vault.
+    /// Deletes the item at `path` for good. The `path` leads to something within the Vault. The error
+    /// is as for `Vault::delete`.
     pub fn delete(&self, path: &str) -> io::Result<()> {
         let (folder, name) = match path.rsplit_once('/') {
             Some((folder, name)) => (format!("./{folder}"), name),
@@ -463,11 +503,12 @@ impl Remote {
                     if let Some(listing) = &mut kept.listing {
                         listing.folders.retain(|folder| !is_within(folder, path));
                         listing.files.retain(|file, _| !is_within(file, path));
+                        listing.unlisted.retain(|file, _| !is_within(file, path));
                     }
                 });
             }
             match self.look(session, rules) {
-                Err(error) if status != 0 || Problem::of(&error).is_none() => Err(error),
+                Err(error) if status != 0 && Problem::of(&error).is_some() => Err(error),
                 _ => Ok(status),
             }
         })?;
@@ -491,7 +532,7 @@ impl Remote {
                 format!("“{path}” leads out of the vault, so it was left as it is."),
                 format!("“{path}”는 Vault 밖으로 이어져 그대로 두었습니다."),
             ))),
-            status => Err(folder_refusal(status, &self.place)),
+            status => Err(io::Error::other(folder_refusal(status, &self.place))),
         }
     }
 
@@ -517,8 +558,8 @@ impl Remote {
                     format!("“{path}”는 {host}의 다른 디스크에 있습니다."),
                 ),
             )),
-            MISSING | NOT_A_FILE | DENIED => folder_refusal(status, &self.place).into(),
-            _ => CreateError::Failed(self.not_written(path)),
+            NOT_WRITTEN => CreateError::Failed(self.not_written(path)),
+            _ => folder_refusal(status, &self.place).into(),
         })
     }
 
@@ -578,9 +619,10 @@ impl Remote {
             match status {
                 0 => {
                     let stamp = stamp_in(&stamp);
-                    self.put(path, |copy| copy.write_all(text.as_bytes()).map(|()| 0))?;
+                    self.put(path, |copy| copy.write_all(text.as_bytes()).map(|()| 0))
+                        .map_err(|error| self.no_copy(path, &error))?;
                     self.kept(|kept| kept.copies.insert(path.into(), stamp.unwrap_or_default()));
-                    self.save()?;
+                    self.save_if_possible();
                 }
                 CHANGED => self.look_at(session, path)?,
                 _ => {}
@@ -590,17 +632,29 @@ impl Remote {
         match status? {
             0 => Ok(()),
             CHANGED => Err(SaveError::Changed),
-            status @ (MISSING | NOT_A_FILE | DENIED) => {
-                Err(folder_refusal(status, &self.place).into())
-            }
-            _ => Err(self.not_written(path).into()),
+            NOT_WRITTEN => Err(self.not_written(path).into()),
+            status => Err(folder_refusal(status, &self.place).into()),
         }
+    }
+
+    /// The file at `path` was saved, but the `error` kept its copy as it was.
+    fn no_copy(&self, path: &str, error: &io::Error) -> io::Error {
+        let host = &self.place.host;
+        io::Error::other(tr(
+            format!(
+                "“{path}” was saved on {host}, but its copy on this computer was not updated: \
+                 {error}"
+            ),
+            format!(
+                "“{path}”를 {host}에는 저장했지만 이 컴퓨터의 복사본을 갱신하지 못했습니다: {error}"
+            ),
+        ))
     }
 
     /// Finds out what became of the one file at `path`.
     fn look_at(&self, session: &mut Session, path: &str) -> io::Result<()> {
         let file = operand_file(path);
-        session.ask(&format!("enter && each \"$PWD\"/{file}"));
+        session.ask(&stamp_of(path));
         session.ask(&format!("enter && get {file}"));
         let mut stamp = Vec::new();
         session.answer(&mut stamp)?;
@@ -609,9 +663,15 @@ impl Remote {
         self.kept(|kept| {
             let stamp = stamp.filter(|_| status != MISSING);
             if let Some(listing) = &mut kept.listing {
+                let files = if listing.files.contains_key(path) {
+                    &mut listing.files
+                } else {
+                    // The next look tells whether it belongs to the others.
+                    &mut listing.unlisted
+                };
                 match &stamp {
-                    Some(stamp) => listing.files.insert(path.into(), stamp.clone()),
-                    None => listing.files.remove(path),
+                    Some(stamp) => files.insert(path.into(), stamp.clone()),
+                    None => files.remove(path),
                 };
             }
             if status == 0 {
@@ -696,6 +756,12 @@ impl Remote {
         }
     }
 
+    /// Where the copy of the file at `path` is, if there is one. It may be too long to show.
+    pub fn last_copy(&self, path: &str) -> Option<PathBuf> {
+        self.kept(|kept| kept.copies.contains_key(path))
+            .then(|| self.copy(path))
+    }
+
     /// Where the copy of the file at `path` is, which is fetched unless it is up to date. While the
     /// other Machine cannot be reached, an older copy will do.
     pub fn fetch(&self, path: &str) -> io::Result<PathBuf> {
@@ -745,8 +811,8 @@ impl Remote {
         anew: bool,
         work: impl Fn(&mut Session, &mut RuleFiles) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut link = lock(&self.link);
-        let done = self.work_on(&mut link, anew, work);
+        let mut connection = lock(&self.connection);
+        let done = self.work_on(&mut connection, anew, work);
         let reached = !done.as_ref().is_err_and(|it| Problem::of(it).is_some());
         if !self.connected.swap(reached, Ordering::Relaxed) && reached {
             self.reconnected.store(true, Ordering::Relaxed);
@@ -756,15 +822,15 @@ impl Remote {
 
     fn work_on<T>(
         &self,
-        link: &mut Link,
+        connection: &mut Connection,
         anew: bool,
         work: impl Fn(&mut Session, &mut RuleFiles) -> io::Result<T>,
     ) -> io::Result<T> {
-        let Link {
+        let Connection {
             session,
             rules,
             failed,
-        } = link;
+        } = connection;
         if let Some((when, problem)) = failed
             && !anew
             && when.elapsed() < Duration::from_secs(10)
@@ -823,8 +889,9 @@ impl Remote {
             seen.take(need, &answer);
             need = Need::default();
             let listing = seen.walk(session, rules, &mut need);
-            if !need.rules.is_empty() {
-                for (file, ..) in &need.rules {
+            if !need.rules.is_empty() || !need.indexes.is_empty() {
+                let rule_files = need.rules.iter().map(|(file, ..)| file);
+                for file in rule_files.chain(need.indexes.iter().map(|(file, _)| file)) {
                     session.ask(&format!("get {}", quote(file)));
                 }
                 for (file, folder, stamp) in std::mem::take(&mut need.rules) {
@@ -832,7 +899,12 @@ impl Remote {
                     // One that cannot be read has no rules, as on this computer.
                     session.answer(&mut text)?;
                     let matcher = Arc::new(matcher(&folder, &text));
-                    rules.insert((file, folder), (stamp, matcher));
+                    rules.rules.insert((file, folder), (stamp, matcher));
+                }
+                for (file, stamp) in std::mem::take(&mut need.indexes) {
+                    let mut index = Vec::new();
+                    session.answer(&mut index)?;
+                    rules.tracked.insert(file, (stamp, tracked(&index)));
                 }
             } else if need.is_empty() {
                 session.rule_files = seen.files.into_keys().collect();
@@ -872,18 +944,24 @@ fn id(host: &str, path: &str) -> String {
 
 impl Kept {
     fn stamp(&self, path: &str) -> Option<&Stamp> {
-        self.listing.as_ref()?.files.get(path)
+        let listing = self.listing.as_ref()?;
+        listing.files.get(path).or(listing.unlisted.get(path))
     }
 
     /// Forgets the copies of files that are gone, and returns their paths.
     fn drop_gone(&mut self) -> Vec<String> {
-        let Some(listing) = &self.listing else {
+        let Some(Listing {
+            files, unlisted, ..
+        }) = &self.listing
+        else {
             return Vec::new();
         };
         let gone = self
             .copies
             .extract_if(.., |path, stamp| {
-                *stamp != Stamp::default() && !listing.files.contains_key(path)
+                *stamp != Stamp::default()
+                    && !files.contains_key(path)
+                    && !unlisted.contains_key(path)
             })
             .map(|(path, _)| path);
         gone.collect()
@@ -902,7 +980,14 @@ impl Listing {
             path: path.clone(),
             folder,
         });
-        State::new(entries.collect(), self.files.clone())
+        let mut state = State {
+            entries: entries.collect(),
+            files: self.files.clone(),
+            unlisted: self.unlisted.clone(),
+        };
+        // Sorts them.
+        add_documents(&mut state.entries, Vec::new());
+        state
     }
 }
 
@@ -911,12 +996,15 @@ impl Listing {
 struct Need {
     /// Paths in the Vault. That itself is empty.
     folders: BTreeSet<String>,
-    /// Files with rules outside the Vault, by their full paths, and `.git` beside them.
+    /// Files with rules outside the Vault, by their full paths, and `.git` beside them. Also those in it
+    /// that git tracks and that a look at the folders did not find.
     files: BTreeSet<String>,
     /// Folders with a `.git`, by their full paths.
     repositories: BTreeSet<String>,
     /// The files with rules to read, the folders they are for, and their stamps.
     rules: Vec<(String, String, Stamp)>,
+    /// The indexes to read, and their stamps.
+    indexes: Vec<(String, Stamp)>,
 }
 
 /// What the other Machine told of the Vault in one look.
@@ -926,8 +1014,15 @@ struct Seen {
     top: String,
     folders: HashMap<String, Folder>,
     files: BTreeMap<String, Option<Stamp>>,
-    /// The file with the rules of each that are not in the repository.
-    repositories: BTreeMap<String, Option<(String, Stamp)>>,
+    repositories: BTreeMap<String, Repository>,
+}
+
+/// The files of a repository that no look at a folder finds, by their full paths.
+#[derive(Default)]
+struct Repository {
+    /// With the rules that are not in the repository.
+    excluded: Option<(String, Stamp)>,
+    index: Option<(String, Stamp)>,
 }
 
 #[derive(Default)]
@@ -953,7 +1048,7 @@ impl Need {
         for (command, paths) in [
             ("look", folders),
             ("each", files),
-            ("excludes", repositories),
+            ("outside", repositories),
         ] {
             for paths in paths.chunks(AT_ONCE) {
                 let paths: Vec<_> = paths.iter().map(|path| quote(path)).collect();
@@ -988,8 +1083,11 @@ impl Seen {
         }
         self.files
             .extend(need.files.into_iter().map(|file| (file, None)));
-        self.repositories
-            .extend(need.repositories.into_iter().map(|path| (path, None)));
+        self.repositories.extend(
+            need.repositories
+                .into_iter()
+                .map(|path| (path, Repository::default())),
+        );
         let mut repository = None;
         for (ix, record) in split(answer, b"//").enumerate() {
             // A name that is no Unicode is left out, as on this computer.
@@ -1012,14 +1110,20 @@ impl Seen {
             match tag {
                 "a" => {
                     let path = &format!("/{path}");
-                    if let Some(repository) = repository.take() {
-                        self.repositories
-                            .insert(repository, Some((path.clone(), stamp)));
+                    if let Some((of, repository)) = repository.take() {
+                        let repository: &mut Repository =
+                            self.repositories.entry(repository).or_default();
+                        let file = Some((path.clone(), stamp));
+                        if of == "i" {
+                            repository.index = file;
+                        } else {
+                            repository.excluded = file;
+                        }
                     } else if let Some(file) = self.files.get_mut(path) {
                         *file = Some(stamp);
                     }
                 }
-                "x" => repository = Some(format!("/{path}")),
+                "i" | "x" => repository = Some((tag, format!("/{path}"))),
                 _ => {
                     let Some((parent, name)) = path.rsplit_once('/') else {
                         continue;
@@ -1113,8 +1217,81 @@ impl Seen {
                 }
             }
         }
+        if need.is_empty() && need.rules.is_empty() {
+            let above = above.into_iter();
+            let above = above.filter(|folder| {
+                let git = self.files.get(&join(folder, ".git"));
+                git.is_some_and(Option::is_some)
+            });
+            self.add_tracked(&mut listing, above.take(1), known, need);
+        }
         listing.folders.sort();
         listing
+    }
+
+    /// Adds the files that git tracks and so does not ignore, whatever the rules say. The repository
+    /// `above` is the one that the Vault is in, unless it is one itself.
+    fn add_tracked<'a>(
+        &self,
+        listing: &mut Listing,
+        above: impl Iterator<Item = &'a str>,
+        known: &RuleFiles,
+        need: &mut Need,
+    ) {
+        /// In bytes. One of a repository so large would take long at each commit.
+        const LONGEST: u64 = 8 * 1024 * 1024;
+        let is_repository = |path: &&str| self.folders.get(*path).is_some_and(|it| it.git);
+        let own = Some("").filter(is_repository);
+        let below = listing.folders.iter().map(String::as_str);
+        let within = own.into_iter().chain(below.filter(is_repository));
+        let within = within.map(|path| join(&self.top, path).trim_end_matches('/').to_owned());
+        let above = above.filter(|_| own.is_none()).map(str::to_owned);
+        let mut found = Vec::new();
+        for repository in above.chain(within) {
+            let index = self.repositories.get(&repository);
+            let Some((file, stamp)) = index.and_then(|it| it.index.as_ref()) else {
+                continue;
+            };
+            if stamp.length().is_none_or(|length| length > LONGEST) {
+                continue;
+            }
+            let Some((_, tracked)) = known.tracked.get(file).filter(|(read, _)| read == stamp)
+            else {
+                need.indexes.push((file.clone(), stamp.clone()));
+                continue;
+            };
+            let top = join(&self.top, "");
+            for path in tracked {
+                let full = join(&repository, path);
+                let Some(path) = full.strip_prefix(&top) else {
+                    continue;
+                };
+                if listing.files.contains_key(path) {
+                    continue;
+                }
+                match self.files.get(&full) {
+                    None => {
+                        need.files.insert(full);
+                    }
+                    Some(Some(stamp)) if stamp.is_of_file() => {
+                        found.push(path.to_owned());
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        for path in without_known(found, listing.files.keys()) {
+            let Some(Some(stamp)) = self.files.get(&join(&self.top, &path)) else {
+                continue;
+            };
+            for (slash, _) in path.match_indices('/') {
+                let folder = &path[..slash];
+                if !listing.folders.iter().any(|known| known == folder) {
+                    listing.folders.push(folder.into());
+                }
+            }
+            listing.files.insert(path, stamp.clone());
+        }
     }
 }
 
@@ -1150,7 +1327,8 @@ impl RuleReader<'_> {
                 self.need.repositories.insert(folder.into());
                 return None;
             };
-            let excluded = excluded.as_ref().map(|(file, stamp)| (&**file, stamp));
+            let excluded = excluded.excluded.as_ref();
+            let excluded = excluded.map(|(file, stamp)| (&**file, stamp));
             let global = seen.files.get(self.global).and_then(Option::as_ref);
             let global = global.map(|stamp| (self.global, stamp));
             let files = excluded.into_iter().chain(global);
@@ -1175,7 +1353,7 @@ impl RuleReader<'_> {
 
     fn read(&mut self, file: &str, folder: &str, stamp: &Stamp) -> Option<Arc<Gitignore>> {
         let key = (file.to_owned(), folder.to_owned());
-        match self.known.get(&key) {
+        match self.known.rules.get(&key) {
             Some((read, rules)) if read == stamp => Some(rules.clone()),
             _ => {
                 self.need.rules.push((key.0, key.1, stamp.clone()));
@@ -1252,6 +1430,11 @@ fn find(text: &[u8], part: &[u8]) -> Option<usize> {
 /// One word of a POSIX shell command, taken literally.
 fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// Asks for the stamp of the file at `path` in the Vault.
+fn stamp_of(path: &str) -> String {
+    format!("enter && each \"$PWD\"/{}", operand_file(path))
 }
 
 /// The stamp in what `each` printed of one file.
@@ -1490,9 +1673,11 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // CREATE_NO_WINDOW: no console flashes up.
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            crate::CREATE_NO_WINDOW,
+        );
         let mut ssh = command.spawn().map_err(|error| {
             let kind = match error.kind() {
                 io::ErrorKind::NotFound => ProblemKind::NoSsh,
@@ -1723,9 +1908,4 @@ fn create_private(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
     create.create(folder)
-}
-
-/// Also after a panic elsewhere: what it holds is whole.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

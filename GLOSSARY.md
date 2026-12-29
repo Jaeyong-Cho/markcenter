@@ -14,7 +14,7 @@ _Avoid_: Note, page, file
 
 **Machine**:
 The computer that holds a **Vault**: this computer or one reached over SSH.
-_Avoid_: Host, remote, server
+_Avoid_: Host, remote, server. Only the name that OpenSSH has for a **Machine**, in the user's SSH configuration, is its host, also in the settings of the app.
 
 **Link**:
 A reference written in a **Document** to another **Document**, or to a heading in one, in standard Markdown or as `[[name]]`.

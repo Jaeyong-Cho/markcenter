@@ -4,13 +4,15 @@
 mod ssh;
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use markcenter::document::{Document, Theirs};
+use markcenter::draft::Drafts;
 use markcenter::vault::Vault;
 use markcenter::watch::{Changes, Watch, watch};
 use tempfile::TempDir;
@@ -47,12 +49,39 @@ on_each_machine! {
     a_file_that_another_one_replaces_is_reported,
     git_is_noticed,
     what_is_hidden_or_ignored_is_not_reported,
+    an_open_document_that_is_not_listed_is_followed,
     a_vault_that_is_gone_is_an_error_until_it_is_back,
     a_check_without_changes_reports_nothing,
 }
 
+/// As when the app stopped in the middle of a save.
+#[test]
+fn what_a_save_left_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = [".markcenter-1-0.tmp", "sub/.markcenter-23-4.tmp"];
+    let kept = [".markcenter-1-1.tmp", ".markcenter-x-0.tmp", "sub/a.md"];
+    for file in old.into_iter().chain(kept) {
+        write(dir.path(), file, "");
+        if file != ".markcenter-1-1.tmp" {
+            let file = File::options().write(true).open(dir.path().join(file));
+            let before = SystemTime::now() - Duration::from_secs(60);
+            file.unwrap().set_modified(before).unwrap();
+        }
+    }
+    let (send, reports) = channel();
+    let _watch = watch(Vault::local(dir.path()), move |report| {
+        // Fails only once the test is over.
+        let _ = send.send(report);
+    });
+    reports.recv_timeout(PATIENCE).unwrap().unwrap();
+
+    assert!(old.iter().all(|file| !dir.path().join(file).exists()));
+    assert!(kept.iter().all(|file| dir.path().join(file).exists()));
+}
+
 struct Watched {
     dir: TempDir,
+    vault: Vault,
     watch: Watch,
     reports: Receiver<io::Result<Changes>>,
 }
@@ -65,7 +94,8 @@ impl Watched {
             write(dir.path(), file, "old");
         }
         let (send, reports) = channel();
-        let watch = watch(open(dir.path()), move |report| {
+        let vault = open(dir.path());
+        let watch = watch(vault.clone(), move |report| {
             // Fails only once the test is over.
             let _ = send.send(report);
         });
@@ -73,6 +103,7 @@ impl Watched {
         assert!(first.entries.is_some());
         Self {
             dir,
+            vault,
             watch,
             reports,
         }
@@ -101,6 +132,17 @@ impl Watched {
             }
         }
         listed
+    }
+
+    /// Waits for a report of the `file`, which the Vault does not list.
+    fn expect_unlisted(&self, file: &str) {
+        if self.vault.is_elsewhere() {
+            // Sooner than it does by itself.
+            self.watch.check();
+        }
+        let changes = self.reports.recv_timeout(PATIENCE).unwrap().unwrap();
+        assert_eq!(changes.unlisted, [file]);
+        assert!(changes.files.is_empty() && changes.entries.is_none());
     }
 
     fn expect_nothing(&self) {
@@ -217,6 +259,40 @@ fn what_is_hidden_or_ignored_is_not_reported(open: Open) {
     // What git ignores can change.
     write(vault.path(), ".gitignore", "");
     vault.expect(&["out/b.md"]);
+}
+
+/// A Link can lead to one that is hidden or that git ignores.
+fn an_open_document_that_is_not_listed_is_followed(open: Open) {
+    let own = tempfile::tempdir().unwrap();
+    let vault = Watched::new(open, &["a.md"]);
+    fs::create_dir(vault.path().join(".git")).unwrap();
+    write(vault.path(), ".gitignore", "private.md\n/out\n");
+    for path in ["private.md", "out/b.md", ".hidden/c.md"] {
+        write(vault.path(), path, "one");
+        vault.vault.fetch(path).unwrap();
+        let drafts = Drafts::new(own.path());
+        let document = Document::open(vault.vault.clone(), path.into(), drafts);
+        let document = document.unwrap().unwrap();
+        // The system has nothing to tell yet.
+        vault.watch.check();
+        vault.expect_unlisted(path);
+
+        document.set_source("two");
+        document.save().unwrap();
+        document.set_source("three");
+        document.keep().unwrap();
+        vault.expect_unlisted(path);
+        assert_eq!(document.find_conflict().unwrap(), None);
+
+        write(vault.path(), path, "theirs");
+        vault.expect_unlisted(path);
+        let theirs = Theirs::Text("theirs".into());
+        assert_eq!(document.find_conflict().unwrap(), Some(theirs));
+
+        fs::remove_file(vault.path().join(path)).unwrap();
+        vault.expect_unlisted(path);
+        assert_eq!(document.find_conflict().unwrap(), Some(Theirs::Deleted));
+    }
 }
 
 fn a_vault_that_is_gone_is_an_error_until_it_is_back(open: Open) {

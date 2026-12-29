@@ -144,12 +144,8 @@ catch {{
 
 /// What the command printed, or the last thing it said when it failed.
 fn run(command: &mut Command) -> io::Result<String> {
-    // The app has no console, so Windows would open one for the child.
     #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
-    }
+    std::os::windows::process::CommandExt::creation_flags(command, crate::CREATE_NO_WINDOW);
     let output = command.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

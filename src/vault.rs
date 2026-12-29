@@ -1,18 +1,20 @@
 //! A Vault: a folder of Documents. Independent of GPUI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write as _};
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use ignore::{DirEntry, WalkBuilder};
 use serde::{Deserialize, Serialize};
 
+use crate::git_index::{index_of, tracked};
 use crate::language::tr;
 use crate::remote::{Place, Remote};
 use crate::search::comparable;
@@ -21,11 +23,24 @@ use crate::search::comparable;
 pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 
 /// A folder that the user has registered, with the Documents below it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Vault {
     machine: Machine,
     trash: Trash,
+    opened: Opened,
 }
+
+/// The paths of the Documents that the app opened. A Vault does not list each: a Link can lead to one
+/// that is hidden or that git ignores.
+pub(crate) type Opened = Arc<Mutex<BTreeSet<String>>>;
+
+impl PartialEq for Vault {
+    fn eq(&self, other: &Self) -> bool {
+        self.machine == other.machine && self.trash == other.trash
+    }
+}
+
+impl Eq for Vault {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Machine {
@@ -121,16 +136,19 @@ impl Vault {
     /// The Vault in a folder of this computer.
     pub fn local(folder: impl Into<PathBuf>) -> Self {
         Self {
-            machine: Machine::This(folder.into()),
+            machine: Machine::This(normal(&folder.into())),
             trash: Trash::System,
+            opened: Opened::default(),
         }
     }
 
     /// The Vault in a folder of another Machine, which has no trash.
     pub fn remote(place: Place) -> Self {
+        let opened = Opened::default();
         Self {
-            machine: Machine::Other(Arc::new(Remote::new(place))),
+            machine: Machine::Other(Arc::new(Remote::new(place, opened.clone()))),
             trash: Trash::System,
+            opened,
         }
     }
 
@@ -162,6 +180,22 @@ impl Vault {
             Machine::This(_) => None,
             Machine::Other(remote) => Some(remote.host()),
         }
+    }
+
+    /// Whether the Vault is on another Machine.
+    pub fn is_elsewhere(&self) -> bool {
+        self.host().is_some()
+    }
+
+    /// Has the reports of the Vault tell of the Document at `path` from now on, also when it is not
+    /// listed.
+    pub(crate) fn follow(&self, path: &str) {
+        lock(&self.opened).insert(path.into());
+    }
+
+    /// Whether the app opened the Document at `path`.
+    pub(crate) fn follows(&self, path: &str) -> bool {
+        lock(&self.opened).contains(path)
     }
 
     /// Whether the Vault could be reached when it was last tried.
@@ -215,21 +249,8 @@ impl Vault {
     /// what it holds: its folders, then its Documents, by name. Of a Vault on another Machine, as it
     /// was last seen, if it ever was.
     pub fn entries(&self) -> io::Result<Vec<Entry>> {
-        let folder = match &self.machine {
-            Machine::This(folder) => folder,
-            Machine::Other(remote) => {
-                let state = remote.last_state().map_or_else(|| remote.state(), Ok)?;
-                return Ok(state.entries);
-            }
-        };
-        // The walk reports a folder that it cannot read and goes on, also when that is the Vault.
-        fs::read_dir(folder)?;
-        let mut entries: Vec<Entry> = walk(folder)
-            .build()
-            .filter_map(|found| entry(folder, &found.ok()?))
-            .collect();
-        entries.sort_by_cached_key(Entry::place);
-        Ok(entries)
+        let state = self.last_state().map_or_else(|| self.state(), Ok)?;
+        Ok(state.entries)
     }
 
     /// The `entries`, and what tells whether a file changed, for every file that is neither hidden
@@ -239,6 +260,7 @@ impl Vault {
             Machine::This(folder) => folder,
             Machine::Other(remote) => return remote.state(),
         };
+        // The walk reports a folder that it cannot read and goes on, also when that is the Vault.
         fs::read_dir(folder)?;
         let mut state = State::default();
         for found in walk(folder).build().flatten() {
@@ -251,7 +273,23 @@ impl Vault {
                 state.files.insert(path, Stamp::of(&file));
             }
         }
-        state.entries.sort_by_cached_key(Entry::place);
+        let mut tracked = Vec::new();
+        for path in tracked_too(folder, &state) {
+            if let Ok(file) = fs::metadata(folder.join(&path)) {
+                state.files.insert(path.clone(), Stamp::of(&file));
+                tracked.push(path);
+            }
+        }
+        tracked.retain(|path| is_document(Path::new(path)));
+        // Sorts them too.
+        add_documents(&mut state.entries, tracked);
+        for path in lock(&self.opened).iter() {
+            if !state.files.contains_key(path)
+                && let Ok(file) = fs::metadata(folder.join(path))
+            {
+                state.unlisted.insert(path.clone(), Stamp::of(&file));
+            }
+        }
         Ok(state)
     }
 
@@ -268,6 +306,29 @@ impl Vault {
         match &self.machine {
             Machine::This(folder) => Some(folder),
             Machine::Other(_) => None,
+        }
+    }
+
+    /// Removes what saves left beside their files when the app stopped in the middle. Another Machine
+    /// does so at each look.
+    pub(crate) fn clean(&self, last: &State) {
+        /// No save takes that long: one of another app that runs may be under way.
+        const AGE: Duration = Duration::from_secs(10);
+        let Machine::This(vault) = &self.machine else {
+            return;
+        };
+        let folders = last.entries.iter().filter(|entry| entry.folder);
+        let folders = folders.map(|entry| vault.join(&entry.path));
+        for folder in iter::once(vault.clone()).chain(folders) {
+            for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let old = || file.metadata().ok()?.modified().ok()?.elapsed().ok();
+                if is_temporary(&file.file_name().to_string_lossy())
+                    && old().is_some_and(|age| age > AGE)
+                {
+                    // It takes space at most.
+                    let _ = fs::remove_file(file.path());
+                }
+            }
         }
     }
 
@@ -294,6 +355,20 @@ impl Vault {
             return Ok(None);
         }
         Ok(String::from_utf8(fs::read(file)?).ok())
+    }
+
+    /// Whether the file of the `document` holds just the `text`, which may be too long for `read`. Of a
+    /// Vault on another Machine, as it was last seen.
+    pub(crate) fn holds(&self, document: &str, text: &str) -> bool {
+        let file = match &self.machine {
+            Machine::This(folder) => Some(folder.join(document)),
+            Machine::Other(remote) => remote.last_copy(document),
+        };
+        file.is_some_and(|file| {
+            // Before the file is read, which may be of any length.
+            fs::metadata(&file).is_ok_and(|file| file.len() == text.len() as u64)
+                && fs::read(&file).is_ok_and(|held| held == text.as_bytes())
+        })
     }
 
     /// Saves `text` as the Document, but only while that still holds `base`, its text as last read.
@@ -351,16 +426,17 @@ impl Vault {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut new = File::create_new(&file).map_err(|error| match error.kind() {
+        // Under another name at first: half of it would look like a change by another program.
+        let new = temporary_beside(&file);
+        let written = write_through(&new, text).and_then(|()| rename_new(&new, &file));
+        if written.is_err() {
+            // It may not even be there.
+            let _ = fs::remove_file(&new);
+        }
+        written.map_err(|error| match error.kind() {
             io::ErrorKind::AlreadyExists => SaveError::Changed,
             _ => SaveError::Failed(error),
-        })?;
-        let written = new.write_all(text.as_bytes()).and_then(|()| new.sync_all());
-        if written.is_err() {
-            // Else half of it would look like a change by another program.
-            let _ = fs::remove_file(&file);
-        }
-        Ok(written?)
+        })
     }
 
     /// Creates an empty Document at `path`, and the folders on the way that are missing. Returns its
@@ -483,7 +559,8 @@ impl Vault {
     }
 
     /// Moves the Document or folder at `path` to the trash, with all that is in it. On another Machine
-    /// it is deleted for good. Never touches the Vault itself, nor what is outside it.
+    /// it is deleted for good. Never touches the Vault itself, nor what is outside it. The error is
+    /// `NotFound` only when the Vault is there and has nothing at `path`.
     pub fn delete(&self, path: &str) -> io::Result<()> {
         if path.split('/').any(|name| ["", ".", ".."].contains(&name)) || path.contains('\0') {
             return Err(io::Error::new(
@@ -495,16 +572,22 @@ impl Vault {
             ));
         }
         let item = match &self.machine {
-            Machine::This(vault) => vault.join(path),
+            Machine::This(vault) => {
+                fs::read_dir(vault).map_err(io::Error::other)?;
+                vault.join(path)
+            }
             Machine::Other(remote) => return remote.delete(path),
         };
-        match &self.trash {
+        item.symlink_metadata()?;
+        let moved = match &self.trash {
             Trash::System => move_to_trash(&item),
             Trash::Folder(trash) => {
                 let name = item.file_name().unwrap_or_default();
                 fs::rename(&item, trash.join(name))
             }
-        }
+        };
+        // Whatever is missing now, it is not the item.
+        moved.map_err(io::Error::other)
     }
 }
 
@@ -666,6 +749,9 @@ fn listed(vault: &Path, path: &str) -> Option<String> {
     let sought = comparable(path);
     let (folder, target) = (vault.to_owned(), PathBuf::from(&sought));
     let on_the_way = move |found: &DirEntry| {
+        if is_hidden(found) {
+            return false;
+        }
         let found = found.path().strip_prefix(&folder).ok();
         let found = found.and_then(Path::to_str);
         found.is_some_and(|found| target.starts_with(comparable(found)))
@@ -712,7 +798,56 @@ fn walk(vault: &Path) -> WalkBuilder {
     let mut walk = WalkBuilder::new(vault);
     // For other programs than git.
     walk.ignore(false);
+    // Also when a rule of git includes it again.
+    walk.filter_entry(|found| !is_hidden(found));
     walk
+}
+
+fn is_hidden(found: &DirEntry) -> bool {
+    // The Vault itself may be.
+    found.depth() > 0 && found.file_name().to_string_lossy().starts_with('.')
+}
+
+/// The files of the `vault` that its walk left out by a rule of git, but that git tracks and so does
+/// not ignore. The `state` holds what the walk found.
+fn tracked_too(vault: &Path, state: &State) -> Vec<String> {
+    let is_repository = |folder: &Path| folder.join(".git").exists();
+    let read = |repository: &Path| tracked(&fs::read(index_of(repository)).unwrap_or_default());
+    let mut found = Vec::new();
+    // As the system calls it, for the folders above.
+    if let Ok(whole) = vault.canonicalize()
+        && let Some(repository) = whole.ancestors().find(|folder| is_repository(folder))
+        && let Some(own) = relative(repository, &whole)
+    {
+        let files = read(repository).into_iter();
+        found.extend(files.filter_map(|file| {
+            if own.is_empty() {
+                return Some(file);
+            }
+            Some(file.strip_prefix(&own)?.strip_prefix('/')?.to_owned())
+        }));
+    }
+    for folder in state.entries.iter().filter(|entry| entry.folder) {
+        let repository = vault.join(&folder.path);
+        if is_repository(&repository) {
+            let files = read(&repository).into_iter();
+            found.extend(files.map(|file| format!("{}/{file}", folder.path)));
+        }
+    }
+    found.retain(|file| !state.files.contains_key(file) && vault.join(file).is_file());
+    without_known(found, state.files.keys())
+}
+
+/// The `found` paths without those that a disk may take for one that is `known`.
+pub(crate) fn without_known<'a>(
+    mut found: Vec<String>,
+    known: impl Iterator<Item = &'a String>,
+) -> Vec<String> {
+    if !found.is_empty() {
+        let mut known: HashSet<String> = known.map(|path| comparable(path)).collect();
+        found.retain(|path| known.insert(comparable(path)));
+    }
+    found
 }
 
 /// A Vault at one moment.
@@ -721,13 +856,8 @@ pub(crate) struct State {
     pub entries: Vec<Entry>,
     /// By their paths, which are as `Entry::path` is.
     pub files: BTreeMap<String, Stamp>,
-}
-
-impl State {
-    pub fn new(mut entries: Vec<Entry>, files: BTreeMap<String, Stamp>) -> Self {
-        entries.sort_by_cached_key(Entry::place);
-        Self { entries, files }
-    }
+    /// The same of the Documents that the app opened although the Vault does not list them.
+    pub unlisted: BTreeMap<String, Stamp>,
 }
 
 /// Differs once a file was written or replaced. Starts with the length of the file.
@@ -752,6 +882,11 @@ impl Stamp {
 
     pub fn length(&self) -> Option<u64> {
         self.0.split(' ').next()?.parse().ok()
+    }
+
+    /// Whether another Machine said that it is of a file, and not of a folder.
+    pub fn is_of_file(&self) -> bool {
+        self.0.contains("egular")
     }
 }
 
@@ -794,8 +929,37 @@ pub(crate) fn temporary_beside(file: &Path) -> PathBuf {
     file.with_file_name(format!(".markcenter-{}-{count}.tmp", process::id()))
 }
 
+/// Whether `temporary_beside` gives such a `name`.
+fn is_temporary(name: &str) -> bool {
+    let numbers = name.strip_prefix(".markcenter-");
+    let numbers = numbers.and_then(|it| it.strip_suffix(".tmp")?.split_once('-'));
+    let is_number = |it: &str| !it.is_empty() && it.bytes().all(|byte| byte.is_ascii_digit());
+    numbers.is_some_and(|(process, count)| is_number(process) && is_number(count))
+}
+
+/// The path of a `folder` without what makes no difference, such as a `/` at its end.
+pub(crate) fn normal(folder: &Path) -> PathBuf {
+    folder.components().collect()
+}
+
+/// Also after a panic elsewhere: what the app keeps in one is whole.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Puts a file with the `text` in place of `file` at once, so that it is never half written.
+pub(crate) fn replace_file(file: &Path, text: &str) -> io::Result<()> {
+    let new = temporary_beside(file);
+    let replaced = write_through(&new, text).and_then(|()| fs::rename(&new, file));
+    if replaced.is_err() {
+        // It may not even be there.
+        let _ = fs::remove_file(&new);
+    }
+    replaced
+}
+
 /// Writes `text` to `file`, down to the disk.
-pub(crate) fn write_through(file: &Path, text: &str) -> io::Result<()> {
+fn write_through(file: &Path, text: &str) -> io::Result<()> {
     let mut file = File::create(file)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
