@@ -48,7 +48,7 @@ pub struct OpenDocument {
     known_deleted: bool,
     /// Whether the app itself changes the text of the editor.
     replacing: bool,
-    /// Finds out whether another program changed the file. Replacing it stops it.
+    /// Looks for a Conflict. Replacing it stops it.
     looking: Task<()>,
     /// Saves after a pause. Replacing it starts the pause anew.
     pause: Task<()>,
@@ -152,11 +152,7 @@ impl OpenDocument {
             if matches!(event, InputEvent::Change) && !this.replacing {
                 this.changes += 1;
                 this.progress = Progress::Changed;
-                this.pause = cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(PAUSE).await;
-                    // Fails only once the Document is closed.
-                    let _ = this.update(cx, |this, cx| this.save(cx));
-                });
+                this.save_later(cx);
                 cx.notify();
             }
         })
@@ -195,22 +191,50 @@ impl OpenDocument {
     /// Something happened to the file.
     pub fn file_changed(&mut self, cx: &mut Context<Self>) {
         self.file_new = true;
-        if self.problem.is_some() {
-            // The Conflict may be another one now, or over.
-            self.save(cx);
-        } else if self.progress == Progress::Changed {
-            // Mostly it was the app itself, and the user is still typing.
-            let document = self.document.clone();
-            let changed = cx.background_spawn(async move { document.is_changed_outside() });
-            self.looking = cx.spawn(async move |this, cx| {
-                if changed.await {
-                    // Runs into the Conflict. Fails only once the Document is closed.
-                    let _ = this.update(cx, |this, cx| this.save(cx));
-                }
-            });
+        if self.progress == Progress::Changed || self.conflict().is_some() {
+            self.find_conflict(cx);
         } else {
             cx.notify();
         }
+    }
+
+    /// Finds out whether the Draft is in a Conflict now, or in one no more. Does not save it.
+    fn find_conflict(&mut self, cx: &mut Context<Self>) {
+        self.take_source(cx);
+        let (document, changes) = (self.document.clone(), self.changes);
+        let found = cx.background_spawn(async move { document.find_conflict() });
+        self.looking = cx.spawn(async move |this, cx| {
+            let found = found.await;
+            // Fails only once the Document is closed.
+            let _ = this.update(cx, |this, cx| {
+                match found {
+                    Err(unsaved) => {
+                        this.problem = Some(unsaved);
+                        // Else what was typed meanwhile is still to be kept.
+                        if this.changes == changes {
+                            this.progress = Progress::Rest;
+                            this.pause = Task::ready(());
+                        }
+                    }
+                    Ok(()) if this.conflict().is_some() => {
+                        this.problem = None;
+                        this.progress = Progress::Changed;
+                        this.save_later(cx);
+                    }
+                    Ok(()) => {}
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// Saves once the user stops typing.
+    fn save_later(&mut self, cx: &mut Context<Self>) {
+        self.pause = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            // Fails only once the Document is closed.
+            let _ = this.update(cx, |this, cx| this.save(cx));
+        });
     }
 
     /// Whether to look at the file now. Asked once for each change.
@@ -311,6 +335,8 @@ impl OpenDocument {
         cx: &mut Context<Self>,
     ) {
         self.take_source(cx);
+        // The save finds a Conflict itself.
+        self.looking = Task::ready(());
         self.pause = Task::ready(());
         self.progress = Progress::Saving;
         let document = self.document.clone();

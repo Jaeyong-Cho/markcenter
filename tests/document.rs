@@ -256,6 +256,33 @@ fn a_save_by_the_app_is_no_change_outside() {
 }
 
 #[test]
+fn looking_for_a_conflict_finds_it_without_a_save() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    document.find_conflict().unwrap();
+    assert_eq!(folders.read(), "a");
+
+    folders.write("theirs");
+    assert_changed(document.find_conflict());
+    assert_eq!(folders.read(), "theirs");
+    // The Draft is kept.
+    assert_eq!(folders.open().source(), "mine");
+
+    folders.write("a");
+    document.find_conflict().unwrap();
+    assert_eq!(folders.read(), "a");
+}
+
+#[test]
+fn a_document_without_a_draft_has_no_conflict() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    folders.write("theirs");
+    document.find_conflict().unwrap();
+}
+
+#[test]
 fn the_same_change_on_both_sides_is_no_conflict() {
     let folders = Folders::new("a");
     let document = folders.open();

@@ -136,8 +136,22 @@ impl Document {
     /// Whether the file holds something else than the text as last read or saved. Waits for a save
     /// that is under way.
     pub fn is_changed_outside(&self) -> bool {
-        let base = lock(&self.base);
-        !matches!(self.vault.read(&self.path), Ok(Some(text)) if text == *base)
+        self.is_other_than(&lock(&self.base))
+    }
+
+    fn is_other_than(&self, base: &str) -> bool {
+        !matches!(self.vault.read(&self.path), Ok(Some(text)) if text == base)
+    }
+
+    /// Whether the Draft, if there is one, is in a Conflict. Then keeps it on this computer, as a
+    /// save would. Never writes to the file.
+    pub fn find_conflict(&self) -> Result<(), Unsaved> {
+        let mut base = lock(&self.base);
+        let text = self.text();
+        if *base == text || !self.is_other_than(&base) {
+            return Ok(());
+        }
+        self.not_saved(&mut base, text, SaveError::Changed)
     }
 
     /// Saves the Draft, if there is one. When that fails, keeps it on this computer.
