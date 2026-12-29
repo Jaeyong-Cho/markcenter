@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 
+use crate::link::{file_name, without_extension};
 use crate::vault::Vault;
 
 const NFC: ComposingNormalizerBorrowed = ComposingNormalizerBorrowed::new_nfc();
@@ -12,6 +13,33 @@ const NFD: DecomposingNormalizerBorrowed = DecomposingNormalizerBorrowed::new_nf
 /// How many letters of a line are shown before the match, and from it on.
 const SHOWN_BEFORE: usize = 40;
 const SHOWN_FROM: usize = 200;
+
+/// The Hangul letters, as they are typed alone, in the order of their parts of a syllable in Unicode.
+const FIRST_LETTERS: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
+const VOWELS: &str = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ";
+const LAST_LETTERS: &str = "ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ";
+
+/// The letters that take two keys.
+const TWO_KEYS: [(char, &str); 18] = [
+    ('ㄳ', "ㄱㅅ"),
+    ('ㄵ', "ㄴㅈ"),
+    ('ㄶ', "ㄴㅎ"),
+    ('ㄺ', "ㄹㄱ"),
+    ('ㄻ', "ㄹㅁ"),
+    ('ㄼ', "ㄹㅂ"),
+    ('ㄽ', "ㄹㅅ"),
+    ('ㄾ', "ㄹㅌ"),
+    ('ㄿ', "ㄹㅍ"),
+    ('ㅀ', "ㄹㅎ"),
+    ('ㅄ', "ㅂㅅ"),
+    ('ㅘ', "ㅗㅏ"),
+    ('ㅙ', "ㅗㅐ"),
+    ('ㅚ', "ㅗㅣ"),
+    ('ㅝ', "ㅜㅓ"),
+    ('ㅞ', "ㅜㅔ"),
+    ('ㅟ', "ㅜㅣ"),
+    ('ㅢ', "ㅡㅣ"),
+];
 
 /// What the user looks for, in the form that it is compared in.
 pub struct Query(String);
@@ -23,6 +51,32 @@ impl Query {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Where its matches are in the `text`, none within another.
+    pub fn within(&self, text: &str) -> Vec<Range<usize>> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut compared = String::with_capacity(text.len());
+        // Where the letter that each byte of `compared` is made of starts in the `text`.
+        let mut starts = Vec::with_capacity(text.len());
+        let mut letters = text.char_indices().peekable();
+        while let Some((start, _)) = letters.next() {
+            while letters.next_if(|(_, part)| joins(*part)).is_some() {}
+            let end = letters.peek().map_or(text.len(), |(at, _)| *at);
+            compared += &comparable(&text[start..end]);
+            starts.resize(compared.len(), start);
+        }
+        let matches = compared.match_indices(&self.0);
+        matches
+            .map(|(at, found)| {
+                let last = starts[at + found.len() - 1];
+                let after = starts[at + found.len()..].iter();
+                let end = after.copied().find(|start| *start > last);
+                starts[at]..end.unwrap_or(text.len())
+            })
+            .collect()
     }
 
     /// What there is to show of the `line` that starts at `line_start` in the text of the
@@ -62,18 +116,56 @@ pub(crate) fn comparable(text: &str) -> String {
     NFC.normalize(text).to_lowercase()
 }
 
+/// Whether `letter` may be a part of the one before it: an accent, or a vowel or end of a Hangul
+/// syllable.
+fn joins(letter: char) -> bool {
+    matches!(letter, '\u{300}'..='\u{36f}' | '\u{1160}'..='\u{11ff}' | '\u{3099}' | '\u{309a}')
+}
+
+/// `text` in a form that starts with that of the same text while it is still being typed. A Hangul
+/// syllable changes with each letter, so it is taken for the keys that write it.
+pub(crate) fn keystrokes(text: &str) -> String {
+    let mut keys = String::with_capacity(text.len());
+    for c in NFD.normalize(&text.to_lowercase()).chars() {
+        let nth = |letters: &str, first: char| {
+            letters
+                .chars()
+                .nth((u32::from(c).checked_sub(u32::from(first))?) as usize)
+        };
+        let letter = nth(FIRST_LETTERS, '\u{1100}')
+            .or_else(|| nth(VOWELS, '\u{1161}'))
+            .or_else(|| nth(LAST_LETTERS, '\u{11a8}'))
+            .unwrap_or(c);
+        match TWO_KEYS.iter().find(|(both, _)| *both == letter) {
+            Some((_, two)) => keys += two,
+            None => keys.push(letter),
+        }
+    }
+    keys
+}
+
 /// Those of the `documents` whose path holds the `query`: first those whose name starts with it,
 /// then those whose name holds it.
 pub fn by_name<'a>(documents: &'a [String], query: &Query) -> Vec<&'a str> {
+    ranked(documents, &query.0, comparable)
+}
+
+/// As `by_name`, for a name without its extension that is still being typed.
+pub(crate) fn by_typed_name<'a>(documents: &'a [String], typed: &str) -> Vec<&'a str> {
+    ranked(documents, &keystrokes(typed), |path| {
+        keystrokes(without_extension(path))
+    })
+}
+
+fn ranked<'a>(documents: &'a [String], query: &str, form: fn(&str) -> String) -> Vec<&'a str> {
     let mut found: Vec<(usize, &str)> = documents
         .iter()
         .filter_map(|document| {
-            let path = comparable(document);
-            let name = path.rsplit('/').next().unwrap_or_default();
+            let path = form(document);
             let rank = [
-                name.starts_with(&query.0),
-                name.contains(&query.0),
-                path.contains(&query.0),
+                file_name(&path).starts_with(query),
+                file_name(&path).contains(query),
+                path.contains(query),
             ];
             Some((rank.iter().position(|fits| *fits)?, &**document))
         })

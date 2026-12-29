@@ -2,6 +2,7 @@
 
 use std::io;
 use std::mem;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -18,7 +19,7 @@ use gpui_kit::component::{
     },
 };
 use gpui_kit::*;
-use markcenter::heading::Fragment;
+use markcenter::heading::{Fragment, headings};
 use markcenter::history::History;
 use markcenter::language::tr;
 use markcenter::link::{Destination, Documents, Lead, Place};
@@ -50,7 +51,7 @@ struct Stop {
 /// Where the user is in the open Vault, and was before.
 #[derive(Default)]
 pub struct Navigation {
-    documents: Documents,
+    documents: Arc<Documents>,
     history: History<Stop>,
     /// Where to go in the open Document, once its text is there.
     going: Option<Position>,
@@ -71,8 +72,12 @@ pub struct Navigation {
 
 impl Navigation {
     pub fn set_documents(&mut self, documents: Documents) {
-        self.documents = documents;
+        self.documents = Arc::new(documents);
         self.marked = None;
+    }
+
+    pub fn documents(&self) -> Arc<Documents> {
+        self.documents.clone()
     }
 
     /// Has the open Document go to the `position`, once its text is there.
@@ -269,7 +274,7 @@ impl Markcenter {
     }
 
     /// Whether the window shows the open Document, which takes a while to parse when it is long.
-    fn is_settled(&self, cx: &App) -> bool {
+    pub fn is_settled(&self, cx: &App) -> bool {
         let Content::Document { text, view, .. } = &self.content else {
             return false;
         };
@@ -286,30 +291,53 @@ impl Markcenter {
             return;
         };
         let rendered = text.read(cx).rendered_text();
-        if self.navigation.marked.as_ref() != Some(&rendered)
-            && matches!(self.listing, Listing::Listed)
-        {
-            self.mark_missing(&rendered, cx);
-            self.navigation.marked = Some(rendered);
-        }
         // The view cannot scroll while the editor is in its place.
         if self.mode == Mode::Read
             && let Some(position) = self.navigation.going.take()
         {
             self.scroll_to(position, cx);
         }
+        let found = self.find_in(&rendered, cx);
+        let listed = matches!(self.listing, Listing::Listed);
+        if found || listed && self.navigation.marked.as_ref() != Some(&rendered) {
+            self.highlight(cx);
+            self.navigation.marked = listed.then_some(rendered);
+        }
     }
 
     /// Puts the caret of the editor to where the user wants to be in the open Document.
-    pub fn place_caret(&self, cx: &mut Context<Self>) {
-        let Content::Document { view, document, .. } = &self.content else {
+    pub fn place_caret(&mut self, cx: &mut Context<Self>) {
+        let Content::Document {
+            view,
+            document,
+            changes,
+            ..
+        } = &self.content
+        else {
             return;
         };
+        let editing = self.mode == Mode::Edit;
         let at = match &self.navigation.going {
             Some(Position::Source(at)) => Some(*at),
             Some(Position::Heading(fragment)) => {
-                fragment.find(&view.headings).map(|heading| heading.at)
+                let open = document.read(cx);
+                let found = if open.changes == *changes {
+                    fragment.find(&view.headings).map(|heading| heading.at)
+                } else {
+                    // The view is of an earlier text.
+                    open.take_source(cx);
+                    let headings = headings(&open.document.text());
+                    fragment.find(&headings).map(|heading| heading.at)
+                };
+                if editing && found.is_none() {
+                    notify_no_heading(fragment, cx);
+                    self.navigation.going = Some(Position::Top);
+                    Some(0)
+                } else {
+                    found
+                }
             }
+            Some(Position::Top) if editing => Some(0),
             _ => None,
         };
         if let Some(at) = at {
@@ -366,32 +394,36 @@ impl Markcenter {
         }));
     }
 
-    /// Has the Links to a name that no Document has look faint.
-    fn mark_missing(&self, rendered: &RenderedText, cx: &mut Context<Self>) {
+    /// Has the Links to a name that no Document has look faint, and what the user looks for stand
+    /// out.
+    pub fn highlight(&self, cx: &mut Context<Self>) {
         let Content::Document {
             text, path, view, ..
         } = &self.content
         else {
             return;
         };
+        let rendered = text.read(cx).rendered_text();
         let theme = cx.theme();
         // Mixed here: the view takes only solid colors.
         let color = theme.background.blend(theme.muted_foreground.opacity(0.6));
         let documents = &self.navigation.documents;
+        let listed = matches!(self.listing, Listing::Listed);
         let missing = view
             .links
             .iter()
-            .filter(|link| matches!(documents.lead(path, &link.to), Lead::Missing(_)));
-        let missing: Vec<_> = missing
+            .filter(|link| listed && matches!(documents.lead(path, &link.to), Lead::Missing(_)));
+        let highlights: Vec<_> = missing
             .filter_map(|link| {
                 let [start, end] =
                     [link.range.start, link.range.end].map(|at| view.from_source(at));
                 rendered.range_for_source(start..end)
             })
             .map(|range| RangeHighlight::new(range, transparent_black()).with_foreground(color))
+            .chain(self.found_highlights(cx))
             .collect();
         // Fails only for what is not in the rendered text.
-        let _ = text.update(cx, |text, cx| text.set_range_highlights(missing, cx));
+        let _ = text.update(cx, |text, cx| text.set_range_highlights(highlights, cx));
     }
 
     /// A Link to the heading at `ix` in the open Document.

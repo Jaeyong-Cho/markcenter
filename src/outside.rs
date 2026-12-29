@@ -286,12 +286,14 @@ impl Markcenter {
         };
         let place = self.same_place(&newer, cx);
         self.navigation.go_next(place);
-        open.update(cx, |open, cx| {
+        let made_of = open.update(cx, |open, cx| {
             open.replace(newer.document, &newer.source_edits, window, cx);
+            open.changes
         });
         self.navigation.end_reading(&newer.view.text, cx);
-        if let Content::Document { view, .. } = &mut self.content {
+        if let Content::Document { view, changes, .. } = &mut self.content {
             **view = newer.view;
+            *changes = made_of;
         }
         self.settle(cx);
         cx.notify();

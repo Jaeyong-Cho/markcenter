@@ -4291,6 +4291,7 @@ dependencies = [
  "gpui-kit",
  "icu_normalizer",
  "ignore",
+ "lsp-types",
  "markdown",
  "notify",
  "percent-encoding",

@@ -1,3 +1,4 @@
+pub mod assist;
 pub mod compare;
 pub mod document;
 pub mod draft;
@@ -9,6 +10,7 @@ pub mod layout;
 pub mod link;
 mod parse;
 pub mod search;
+pub mod suggest;
 pub mod target;
 pub mod update;
 pub mod vault;

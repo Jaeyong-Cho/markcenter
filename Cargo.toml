@@ -16,6 +16,8 @@ data-url = "0.3"
 dirs = "6"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 ignore = "0.4"
+# Of the suggestions in the editor of gpui-kit.
+lsp-types = "0.97"
 # The parser of gpui-kit, so that both read a Document the same way.
 markdown = "1"
 notify = "9"
