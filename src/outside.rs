@@ -126,6 +126,7 @@ impl Markcenter {
             }
             Err(error) => {
                 self.outside.listing = None;
+                self.outline.forget_vault();
                 self.listing = Listing::Failed(error);
                 return;
             }
@@ -138,6 +139,7 @@ impl Markcenter {
             self.outside.listed = true;
             self.list(Task::ready(Ok(entries)), None, cx);
         }
+        self.read_links(&changes.files, cx);
         let Some(vault) = self.opened_vault() else {
             return;
         };
@@ -203,6 +205,7 @@ impl Markcenter {
                             }
                         }
                         this.navigation.set_documents(documents);
+                        this.find_backlinks(cx);
                         let is_listed = |show: &mut String| shown.iter().any(|it| it.path == *show);
                         let show = this.outside.show.take_if(is_listed);
                         this.fill_tree(shown, show, cx);

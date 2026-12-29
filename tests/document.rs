@@ -115,6 +115,16 @@ fn places_in_the_editor_and_in_the_file_match() {
 }
 
 #[test]
+fn a_place_in_the_file_is_found_in_the_draft() {
+    let folders = Folders::new("one\r\ntwo\r\nthree\r\n");
+    let document = folders.open();
+    assert_eq!(document.from_file(10), 10);
+    document.set_source("zero\none\ntwo\nthree\n");
+    assert_eq!(document.from_file(10), 16);
+    assert_eq!(&document.text()[16..], "three\r\n");
+}
+
+#[test]
 fn a_file_with_both_line_breaks_changes_only_where_it_was_edited() {
     let file = "a\r\nb\nc\r\nd\r\r\ne";
 

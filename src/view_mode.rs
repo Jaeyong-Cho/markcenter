@@ -22,7 +22,7 @@ use crate::open::Content;
 
 /// How long the user stops typing before the rendered view follows. Showing a long Document anew
 /// holds up the window for a moment.
-const PAUSE: Duration = Duration::from_millis(150);
+pub const PAUSE: Duration = Duration::from_millis(150);
 const LONG_PAUSE: Duration = Duration::from_secs(1);
 const LONG: usize = 200 * 1024;
 
@@ -442,7 +442,11 @@ impl Markcenter {
         } else {
             *changes
         };
-        if self.mode() == Mode::Edit || made == now {
+        if self.mode() == Mode::Edit {
+            self.follow_headings(cx);
+            return;
+        }
+        if made == now {
             return;
         }
         let pause = if view.text.len() > LONG {

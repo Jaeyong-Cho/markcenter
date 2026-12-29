@@ -40,6 +40,8 @@ pub enum Position {
     Heading(Fragment),
     /// An offset of the source.
     Source(usize),
+    /// An offset of the file. In the Draft it may be elsewhere, which only reading the Document tells.
+    InFile(usize),
     /// Where the user left the view.
     Left(Spot),
 }
@@ -95,6 +97,19 @@ impl Navigation {
     /// Has the open Document start at its top, once its text is there.
     pub fn start_at_top(&mut self) {
         self.going = Some(Position::Top);
+    }
+
+    /// The place in the file of the open Document to go to.
+    pub fn place_in_file(&self) -> Option<usize> {
+        match self.going {
+            Some(Position::InFile(at)) => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Has the open Document start at the offset `at` of its text, once that is there.
+    pub fn start_at(&mut self, at: usize) {
+        self.going = Some(Position::Source(at));
     }
 
     pub fn is_reading(&self) -> bool {
@@ -224,6 +239,20 @@ impl Markcenter {
         if let Some(Stop { document, position }) = stop {
             self.go(document, position, cx);
         }
+    }
+
+    /// Goes to the heading with the `anchor` in the Document that the window shows.
+    pub fn go_to_heading(&mut self, anchor: String, cx: &mut Context<Self>) {
+        let Some(document) = self.opened_document().map(str::to_owned) else {
+            return;
+        };
+        if !self.shows(&document) {
+            return;
+        }
+        if let Some(left) = self.stop(cx) {
+            self.navigation.history.visit(left);
+        }
+        self.go(document, Position::Heading(Fragment::Anchor(anchor)), cx);
     }
 
     fn go(&mut self, document: String, position: Position, cx: &mut Context<Self>) {
@@ -389,7 +418,7 @@ impl Markcenter {
         };
         let at = match &going {
             Position::Top => Some(0),
-            Position::Source(at) => Some(*at),
+            Position::Source(at) | Position::InFile(at) => Some(*at),
             Position::Heading(fragment) => {
                 let open = document.read(cx);
                 let found = if open.changes == *changes {
@@ -434,7 +463,7 @@ impl Markcenter {
                 return;
             }
             Position::Top => None,
-            Position::Source(at) => Some(at),
+            Position::Source(at) | Position::InFile(at) => Some(at),
             Position::Heading(fragment) => {
                 let heading = fragment.find(&view.headings);
                 if heading.is_none() {

@@ -79,7 +79,6 @@ struct Kept {
     /// The stamps that the files had when they were copied. Empty for one that is not listed.
     copies: BTreeMap<String, Stamp>,
     /// Why listed Documents were not copied: what `get` returned.
-    #[serde(skip)]
     refused: BTreeMap<String, u8>,
 }
 
@@ -283,31 +282,32 @@ impl Remote {
         received
     }
 
-    /// Where the copy of the Document at `path` is. `None` when it is too long to show.
+    /// Where the copy of the Document at `path` is. `None` when it is too long to show. Never waits
+    /// for the other Machine once the Vault was seen.
     pub fn document(&self, path: &str) -> io::Result<Option<PathBuf>> {
         enum Known {
             Copied,
             TooLong,
             Refused(u8),
-            Unknown,
+            Nothing,
         }
         let known = self.kept(|kept| {
-            let listed = kept.stamp(path).and_then(Stamp::length);
-            if listed.is_some_and(|length| length > MAX_BYTES) {
+            let length = kept.stamp(path).and_then(Stamp::length);
+            if length.is_some_and(|length| length > MAX_BYTES) {
                 Known::TooLong
-            } else if listed.is_some() && kept.copies.contains_key(path) {
+            } else if kept.copies.contains_key(path) {
                 Known::Copied
-            } else if let Some(refused) = kept.refused.get(path) {
-                Known::Refused(*refused)
+            } else if kept.listing.is_some() {
+                Known::Refused(kept.refused.get(path).copied().unwrap_or(MISSING))
             } else {
-                Known::Unknown
+                Known::Nothing
             }
         });
         match known {
             Known::Copied => Ok(Some(self.copy(path))),
             Known::TooLong => Ok(None),
             Known::Refused(status) => Err(refusal(status, path)),
-            Known::Unknown => self.fetch(path).map(Some),
+            Known::Nothing => self.fetch(path).map(Some),
         }
     }
 

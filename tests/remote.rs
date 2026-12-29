@@ -11,6 +11,8 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use markcenter::backlink::Index;
+use markcenter::link::Documents;
 use markcenter::remote::{Problem, ProblemKind, forget_others};
 use markcenter::vault::{CreateError, SaveError, Vault};
 use markcenter::watch::{Changes, watch};
@@ -398,6 +400,19 @@ fn a_document_that_may_not_be_read_is_listed_and_says_so() {
     assert_eq!(vault.read("a.md").unwrap().as_deref(), Some("a"));
     let denied = vault.read("secret.md").unwrap_err();
     assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+
+    // Nor does it take a connection to say so, or that one is gone.
+    let connections = server.connections();
+    drop(vault);
+    let vault = server.vault("~/notes");
+    let denied = vault.read("secret.md").unwrap_err();
+    assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(
+        vault.read("gone.md").unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(vault.read("a.md").unwrap().as_deref(), Some("a"));
+    assert_eq!(server.connections(), connections);
 }
 
 #[test]
@@ -428,6 +443,28 @@ fn without_a_connection_the_copies_are_shown_until_it_is_back() {
     let back = reports.recv_timeout(PATIENCE).unwrap().unwrap();
     assert_eq!(back.files, ["a.md"]);
     assert_eq!(vault.read("a.md").unwrap().as_deref(), Some("changed"));
+}
+
+#[test]
+fn backlinks_are_found_in_the_copies() {
+    let server = Server::new("");
+    server.write("notes/a.md", "[[b]]");
+    server.write("notes/b.md", "");
+    server.write("notes/gone.md", "[[b]]");
+    drop(server.vault("~/notes").entries().unwrap());
+    server.set("exit 255");
+    let connections = server.connections();
+    let vault = server.vault("~/notes");
+
+    let documents = vault.documents().unwrap();
+    let mut index = Index::default();
+    index.read(&vault, &documents);
+    index.read(&vault, &["never/there.md".into()]);
+
+    let found = index.backlinks(&Documents::new(documents), "b.md");
+    let found: Vec<_> = found.iter().map(|link| &*link.document).collect();
+    assert_eq!(found, ["a.md", "gone.md"]);
+    assert_eq!(server.connections(), connections);
 }
 
 #[test]
