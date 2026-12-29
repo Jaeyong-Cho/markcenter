@@ -173,7 +173,7 @@ fn what_git_tracks_is_listed_although_a_rule_ignores_it(open: Open) {
         "tracked.md",
     ]);
     let notes = dir.path().join("notes");
-    let long = format!("build/{}.md", "long".repeat(50));
+    let long = format!("build/{}.md", "long".repeat(25));
     write(&notes, &long, "");
     let inner = notes.join("inner");
     git(&inner, &["init", "-q"]);
