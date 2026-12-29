@@ -1,7 +1,7 @@
 //! The Links of a Document, and where each leads.
 
 use markcenter::heading::{Fragment, headings};
-use markcenter::link::{Destination, Documents, Lead, Place, links};
+use markcenter::link::{Destination, Documents, Lead, Place, link_at, links};
 use markcenter::target::Target;
 
 /// The Links of `source`: what is written there, and what it leads to.
@@ -302,4 +302,21 @@ fn a_document_for_a_name_that_leads_nowhere_is_where_the_name_leads() {
         let after = documents(&[paths[0], paths[1], path]);
         assert_eq!(after.lead(from, &link), to(path));
     }
+}
+
+#[test]
+fn a_link_is_found_at_an_offset_of_the_source() {
+    let source = "한글 [a](b.md) [[c#D]] <https://a.com> [text][Ref] [ref]\n\n[ref]: d.md\n";
+    let at = |part: &str| link_at(source, source.find(part).unwrap());
+    assert_eq!(at("한글"), None);
+    assert_eq!(at("[a]"), Some(url("b.md")));
+    assert_eq!(at(".md)"), Some(url("b.md")));
+    assert_eq!(at(" [[c"), None);
+    assert_eq!(at("c#D"), Some(name("c", Some("D"))));
+    assert_eq!(at("a.com"), Some(url("https://a.com")));
+    // Through a definition, and there.
+    assert_eq!(at("[text]"), Some(url("d.md")));
+    assert_eq!(at("[ref]\n"), Some(url("d.md")));
+    assert_eq!(at("d.md"), Some(url("d.md")));
+    assert_eq!(link_at("[a][b]", 1), None);
 }

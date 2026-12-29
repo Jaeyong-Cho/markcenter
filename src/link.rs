@@ -55,6 +55,35 @@ pub(crate) fn links_in(source: &str, root: &Node) -> Vec<Link> {
     links
 }
 
+/// Where the Link at the `offset` of the `source` leads, also when a definition tells that.
+pub fn link_at(source: &str, offset: usize) -> Option<Destination> {
+    let root = parse(source)?;
+    let links = links_in(source, &root);
+    if let Some(link) = links.iter().find(|link| link.range.contains(&offset)) {
+        return Some(link.to.clone());
+    }
+    let name = reference_at(&root, offset)?;
+    definition(&root, name)
+}
+
+fn reference_at(node: &Node, offset: usize) -> Option<&str> {
+    if let Node::LinkReference(reference) = node {
+        let here = range(node)?.contains(&offset);
+        return here.then_some(&reference.identifier);
+    }
+    let mut children = node.children().into_iter().flatten();
+    children.find_map(|child| reference_at(child, offset))
+}
+
+/// Of several with the same `name` the first holds.
+fn definition(node: &Node, name: &str) -> Option<Destination> {
+    if let Node::Definition(found) = node {
+        return (found.identifier == name).then(|| Destination::Url(found.url.clone()));
+    }
+    let mut children = node.children().into_iter().flatten();
+    children.find_map(|child| definition(child, name))
+}
+
 fn collect(source: &str, node: &Node, links: &mut Vec<Link>) {
     let url = match node {
         Node::Link(link) => Some(&link.url),
@@ -234,6 +263,8 @@ pub struct Place {
 pub struct Documents {
     /// By the name of the file, with the extension and without. The shortest path first.
     by_name: HashMap<String, Vec<Document>>,
+    /// The shortest first.
+    paths: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -271,8 +302,8 @@ impl Documents {
             )
         });
         let mut by_name: HashMap<String, Vec<Document>> = HashMap::new();
-        for path in paths {
-            let whole = comparable(&path);
+        for path in &paths {
+            let whole = comparable(path);
             let bare = without_extension(&whole).to_owned();
             for name in [&whole, &bare].map(|path| file_name(path).to_owned()) {
                 let document = Document {
@@ -283,7 +314,11 @@ impl Documents {
                 by_name.entry(name).or_default().push(document);
             }
         }
-        Self { by_name }
+        Self { by_name, paths }
+    }
+
+    pub(crate) fn paths(&self) -> &[String] {
+        &self.paths
     }
 
     /// Where a Link in the Document at `from` leads.
@@ -409,20 +444,37 @@ impl Documents {
             let heading = Heading::link_text(headings, ix).map(|text| format!("#{text}"));
             return format!("[[{name}{}]]", heading.unwrap_or_default());
         }
-        let (text, anchor) = headings.get(ix).map_or((file_name(path), ""), |heading| {
-            (&heading.text, &heading.anchor)
+        let (text, anchor) = headings.get(ix).map_or((file_name(path), None), |heading| {
+            (&heading.text, Some(&*heading.anchor))
         });
-        let [file, anchor] =
-            [file_name(path), anchor].map(|part| utf8_percent_encode(part, NOT_IN_ADDRESS));
-        format!("[{}]({file}#{anchor})", escaped(text))
+        standard(path, path, Err(text), anchor)
     }
 }
 
-fn file_name(path: &str) -> &str {
+/// A standard Link in the Document at `from` to the one at `path`, and to the heading in it with the
+/// `anchor`. It shows the `label`: Markdown, or else plain text.
+pub(crate) fn standard(
+    from: &str,
+    path: &str,
+    label: Result<&str, &str>,
+    anchor: Option<&str>,
+) -> String {
+    let common = from.split_inclusive('/').zip(path.split_inclusive('/'));
+    let common = common.take_while(|(a, b)| a == b && a.ends_with('/'));
+    let common: usize = common.map(|(folder, _)| folder.len()).sum();
+    let encoded = |part| utf8_percent_encode(part, NOT_IN_ADDRESS).to_string();
+    let up = "../".repeat(from[common..].matches('/').count());
+    let down: Vec<String> = path[common..].split('/').map(encoded).collect();
+    let anchor = anchor.map_or_else(String::new, |anchor| format!("#{}", encoded(anchor)));
+    let label = label.map_or_else(escaped, str::to_owned);
+    format!("[{label}]({up}{}{anchor})", down.join("/"))
+}
+
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
 /// The `path` of a Document without its extension.
-fn without_extension(path: &str) -> &str {
+pub(crate) fn without_extension(path: &str) -> &str {
     path.rsplit_once('.').map_or(path, |(bare, _)| bare)
 }

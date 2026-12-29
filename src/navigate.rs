@@ -2,6 +2,7 @@
 
 use std::io;
 use std::mem;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -18,7 +19,7 @@ use gpui_kit::component::{
     },
 };
 use gpui_kit::*;
-use markcenter::heading::Fragment;
+use markcenter::heading::{Fragment, headings};
 use markcenter::history::History;
 use markcenter::language::tr;
 use markcenter::link::{Destination, Documents, Lead, Place};
@@ -50,7 +51,7 @@ struct Stop {
 /// Where the user is in the open Vault, and was before.
 #[derive(Default)]
 pub struct Navigation {
-    documents: Documents,
+    documents: Arc<Documents>,
     history: History<Stop>,
     /// Where to go in the open Document, once its text is there.
     going: Option<Position>,
@@ -71,8 +72,12 @@ pub struct Navigation {
 
 impl Navigation {
     pub fn set_documents(&mut self, documents: Documents) {
-        self.documents = documents;
+        self.documents = Arc::new(documents);
         self.marked = None;
+    }
+
+    pub fn documents(&self) -> Arc<Documents> {
+        self.documents.clone()
     }
 
     /// Has the open Document go to the `position`, once its text is there.
@@ -305,15 +310,38 @@ impl Markcenter {
     }
 
     /// Puts the caret of the editor to where the user wants to be in the open Document.
-    pub fn place_caret(&self, cx: &mut Context<Self>) {
-        let Content::Document { view, document, .. } = &self.content else {
+    pub fn place_caret(&mut self, cx: &mut Context<Self>) {
+        let Content::Document {
+            view,
+            document,
+            changes,
+            ..
+        } = &self.content
+        else {
             return;
         };
+        let editing = self.mode == Mode::Edit;
         let at = match &self.navigation.going {
             Some(Position::Source(at)) => Some(*at),
             Some(Position::Heading(fragment)) => {
-                fragment.find(&view.headings).map(|heading| heading.at)
+                let open = document.read(cx);
+                let found = if open.changes == *changes {
+                    fragment.find(&view.headings).map(|heading| heading.at)
+                } else {
+                    // The view is of an earlier text.
+                    open.take_source(cx);
+                    let headings = headings(&open.document.text());
+                    fragment.find(&headings).map(|heading| heading.at)
+                };
+                if editing && found.is_none() {
+                    notify_no_heading(fragment, cx);
+                    self.navigation.going = Some(Position::Top);
+                    Some(0)
+                } else {
+                    found
+                }
             }
+            Some(Position::Top) if editing => Some(0),
             _ => None,
         };
         if let Some(at) = at {
