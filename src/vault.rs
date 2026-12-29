@@ -79,7 +79,7 @@ impl From<io::Error> for SaveError {
     }
 }
 
-/// Why nothing was created.
+/// Why nothing was created or renamed.
 #[derive(Debug)]
 pub enum CreateError {
     Name(BadName),
@@ -87,6 +87,8 @@ pub enum CreateError {
     Exists,
     /// Git ignores the name, so the Vault would not show it.
     Ignored,
+    /// The folder would be within itself.
+    Inside,
     Failed(io::Error),
 }
 
@@ -362,14 +364,7 @@ impl Vault {
         let mut created = Vec::new();
         let result = self.create_all(path, folder, &mut created);
         if result.is_err() {
-            for new in created.iter().rev() {
-                // Only what is still empty: another program may have used it already.
-                if new.is_dir() {
-                    let _ = fs::remove_dir(new);
-                } else if new.metadata().is_ok_and(|new| new.len() == 0) {
-                    let _ = fs::remove_file(new);
-                }
-            }
+            remove_created(&created);
         }
         result
     }
@@ -382,15 +377,7 @@ impl Vault {
         created: &mut Vec<PathBuf>,
     ) -> Result<String, CreateError> {
         let vault = self.folder()?;
-        // One by one, so that the folder of a Vault that is gone is not created.
-        for (slash, _) in path.match_indices('/') {
-            let parent = vault.join(&path[..slash]);
-            match fs::create_dir(&parent) {
-                Ok(()) => created.push(parent),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        create_parents(vault, path, created)?;
         let new = vault.join(path);
         // Both fail when something has the name, by the rules of the disk.
         let result = if folder {
@@ -412,6 +399,66 @@ impl Vault {
         listed(vault, path).ok_or(CreateError::Ignored)
     }
 
+    /// Whether the Document or folder at `from` can be at `to`, as far as can be told before.
+    pub fn check_rename(&self, from: &str, to: &str) -> Result<(), CreateError> {
+        let vault = self.folder()?;
+        for name in to.split('/') {
+            if !from.split('/').any(|old| old == name) {
+                check_name(name).map_err(CreateError::Name)?;
+            }
+        }
+        if to != from && is_within(to, from) {
+            return Err(CreateError::Inside);
+        }
+        if vault.join(to).symlink_metadata().is_ok() && !differs_in_case(vault, from, to)? {
+            return Err(CreateError::Exists);
+        }
+        Ok(())
+    }
+
+    /// Moves the Document or folder at `from` to `to`, with the folders on the way that are missing.
+    /// Never replaces what is there. Returns its path as `entries` gives it.
+    pub fn rename(&self, from: &str, to: &str) -> Result<String, CreateError> {
+        self.check_rename(from, to)?;
+        let mut created = Vec::new();
+        let result = self.rename_into(from, to, &mut created);
+        if result.is_err() {
+            remove_created(&created);
+        }
+        result
+    }
+
+    /// Adds to `created` all folders that it creates.
+    fn rename_into(
+        &self,
+        from: &str,
+        to: &str,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<String, CreateError> {
+        let vault = self.folder()?;
+        create_parents(vault, to, created)?;
+        let [old, new] = [from, to].map(|path| vault.join(path));
+        if differs_in_case(vault, from, to)? {
+            fs::rename(&old, &new)?;
+        } else {
+            rename_new(&old, &new).map_err(|error| match error.kind() {
+                // What Windows says where something has the name.
+                io::ErrorKind::PermissionDenied if new.symlink_metadata().is_ok() => {
+                    CreateError::Exists
+                }
+                // The disk may take two names for the same that differ.
+                io::ErrorKind::InvalidInput if old.is_dir() => CreateError::Inside,
+                _ => error.into(),
+            })?;
+        }
+        // Only now, since the rules of git tell files from folders.
+        if let Some(listed) = listed(vault, to) {
+            return Ok(listed);
+        }
+        fs::rename(&new, &old)?;
+        Err(CreateError::Ignored)
+    }
+
     /// Moves the Document or folder at `path` to the trash, with all that is in it.
     pub fn delete(&self, path: &str) -> io::Result<()> {
         let item = self.folder()?.join(path);
@@ -423,6 +470,101 @@ impl Vault {
             }
         }
     }
+}
+
+/// Creates the folders of `path` that are missing, and adds them to `created`. One by one, so that the
+/// folder of a Vault that is gone is not created.
+fn create_parents(vault: &Path, path: &str, created: &mut Vec<PathBuf>) -> io::Result<()> {
+    for (slash, _) in path.match_indices('/') {
+        let parent = vault.join(&path[..slash]);
+        match fs::create_dir(&parent) {
+            Ok(()) => created.push(parent),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn remove_created(created: &[PathBuf]) {
+    for new in created.iter().rev() {
+        // Only what is still empty: another program may have used it already.
+        if new.is_dir() {
+            let _ = fs::remove_dir(new);
+        } else if new.metadata().is_ok_and(|new| new.len() == 0) {
+            let _ = fs::remove_file(new);
+        }
+    }
+}
+
+/// Whether `to` only writes the name of the item at `from` in another way, which the disk takes for
+/// the same.
+fn differs_in_case(vault: &Path, from: &str, to: &str) -> io::Result<bool> {
+    if from == to || comparable(from) != comparable(to) {
+        return Ok(false);
+    }
+    let new = vault.join(to);
+    let (Some(folder), Some(name)) = (new.parent(), new.file_name()) else {
+        return Ok(false);
+    };
+    // On other disks it is another item.
+    if new.symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    for item in fs::read_dir(folder)? {
+        if item?.file_name() == name {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Renames `old` to `new`, and fails when that is there.
+fn rename_new(old: &Path, new: &Path) -> io::Result<()> {
+    match rename_exclusive(old, new) {
+        // Not every disk can do it at once.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            if new.symlink_metadata().is_ok() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            fs::rename(old, new)
+        }
+        renamed => renamed,
+    }
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn rename_exclusive(old: &Path, new: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(CWD, old, CWD, new, RenameFlags::NOREPLACE)?)
+}
+
+#[cfg(windows)]
+fn rename_exclusive(old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        // Only the folder, since the item may be a symlink. In this form a path can be long.
+        let folder = path.parent().unwrap_or(path).canonicalize()?;
+        let path = folder.join(path.file_name().unwrap_or_default());
+        Ok(path.as_os_str().encode_wide().chain([0]).collect())
+    };
+    let (old, new) = (wide(old)?, wide(new)?);
+    // SAFETY: both are strings that end in a zero, and live until it returns.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
+fn rename_exclusive(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// What `entries` calls the item at `path`. `None` when it leaves it out.

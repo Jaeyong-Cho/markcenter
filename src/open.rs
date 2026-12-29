@@ -120,6 +120,7 @@ impl Markcenter {
     /// Opens the `vault`, and the `document` in it.
     pub fn open_vault(&mut self, vault: Vault, document: Option<String>, cx: &mut Context<Self>) {
         self.close_vault(cx);
+        let document = self.finish_move(&vault, document, cx);
         let Address { host, path } = vault.address();
         self.layout.opened = Some(Opened {
             host,
@@ -146,6 +147,7 @@ impl Markcenter {
     /// `show`, or else the folder that was selected, or else the open Document.
     pub fn fill_tree(&mut self, entries: Vec<Entry>, show: Option<String>, cx: &mut Context<Self>) {
         let open = self.opened_document().map(SharedString::new);
+        let moved = self.outside.take_move();
         self.tree.update(cx, |tree, cx| {
             // Where the user scrolled to stays, unless there is something to show.
             let first = tree.entry(0).is_none();
@@ -155,6 +157,10 @@ impl Markcenter {
             let mut unfolded = HashSet::new();
             for entry in (0..).map_while(|ix| tree.entry(ix)) {
                 add_unfolded(entry.item(), &mut unfolded);
+            }
+            if let Some(moved) = moved {
+                let paths = unfolded.iter().map(|path| moved.path(path).into());
+                unfolded = paths.collect();
             }
             let entries = &mut entries.into_iter().peekable();
             tree.set_items(tree_items(entries, "", &unfolded), cx);

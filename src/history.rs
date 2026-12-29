@@ -34,6 +34,11 @@ impl<T> History<T> {
         Some(place)
     }
 
+    /// All of them, in no order.
+    pub fn places(&mut self) -> impl Iterator<Item = &mut T> {
+        self.before.iter_mut().chain(&mut self.after)
+    }
+
     pub fn can_go_back(&self) -> bool {
         !self.before.is_empty()
     }

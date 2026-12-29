@@ -135,6 +135,7 @@ impl OpenDocument {
             return editor.clone();
         }
         let source = self.document.source();
+        let document = cx.weak_entity();
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language("markdown")
@@ -144,7 +145,7 @@ impl OpenDocument {
                 .default_value(source);
             let colors = |_: &str| Some(Box::<Colors>::default() as Box<dyn InputHighlighter>);
             editor.set_highlighter_factory(Rc::new(colors), cx);
-            suggest_links(&mut editor, app, self.document.clone());
+            suggest_links(&mut editor, app, document);
             editor.set_selected_range(self.caret..self.caret, cx);
             editor
         });
@@ -368,6 +369,21 @@ impl OpenDocument {
         });
     }
 
+    /// Goes on with the `document`, which is this one after a move, and which `edits` lead to from the
+    /// source in the editor.
+    pub fn follow_move(
+        &mut self,
+        document: Arc<Document>,
+        edits: &Edits,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace(document, edits, window, cx);
+        self.draft = self.document.has_draft();
+        self.touched |= self.draft;
+        self.file_changed(cx);
+    }
+
     /// Lets go of the Draft.
     pub fn forget(&mut self) {
         self.editor = None;
@@ -555,6 +571,10 @@ impl Markcenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // It takes a moment. Should the app be stopped anyway, the next start finishes it.
+        if self.moving {
+            return;
+        }
         if self.keep_all(cx) {
             // Once this is no longer borrowed, since quitting keeps them again.
             cx.defer(quit);

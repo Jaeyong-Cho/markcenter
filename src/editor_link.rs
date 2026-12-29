@@ -1,14 +1,12 @@
 //! Writing and following Links in the editor.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::component::input::{CompletionProvider, EditorState, Rope, RopeExt as _};
 use gpui_kit::*;
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Range, TextEdit,
 };
-use markcenter::document::Document;
 use markcenter::link::link_at;
 use markcenter::suggest::{Suggestion, suggestions};
 
@@ -19,7 +17,7 @@ use crate::editor::OpenDocument;
 pub fn suggest_links(
     editor: &mut EditorState,
     app: WeakEntity<Markcenter>,
-    document: Arc<Document>,
+    document: WeakEntity<OpenDocument>,
 ) {
     let lsp = editor.lsp_mut();
     lsp.completion_provider = Some(Rc::new(LinkCompletion { app, document }));
@@ -29,7 +27,7 @@ pub fn suggest_links(
 
 struct LinkCompletion {
     app: WeakEntity<Markcenter>,
-    document: Arc<Document>,
+    document: WeakEntity<OpenDocument>,
 }
 
 impl CompletionProvider for LinkCompletion {
@@ -50,6 +48,7 @@ impl CompletionProvider for LinkCompletion {
         cx.spawn(async move |cx| {
             // Not before: the app may be what changes the text.
             let documents = app.read_with(cx, |app, _| app.navigation.documents())?;
+            let document = document.read_with(cx, |open, _| open.document.clone())?;
             let items = cx.background_spawn(async move {
                 let read = |path: &str| document.vault().read(path).ok().flatten();
                 suggestions(&text.to_string(), caret, document.path(), &documents, read)

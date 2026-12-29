@@ -8,6 +8,7 @@ mod files;
 mod find_bar;
 mod finder;
 mod media;
+mod mover;
 mod navigate;
 mod open;
 mod other_machine;
@@ -41,6 +42,7 @@ use markcenter::draft::Drafts;
 use markcenter::language::{Language, tr};
 use markcenter::layout::{Layout, Mode, WindowSize};
 use markcenter::remote::Place;
+use markcenter::rename::Journal;
 use markcenter::vault::{Address, Vault};
 use markcenter::vault_list::VaultList;
 
@@ -82,6 +84,8 @@ struct Markcenter {
     /// To tell the user what happens in the background.
     window: AnyWindowHandle,
     navigation: Navigation,
+    /// Whether the app moves something in the open Vault. Nothing else happens to it meanwhile.
+    moving: bool,
     /// The path of a Document that was just created, until it is open.
     new_document: Option<String>,
     find_bar: Option<FindBar>,
@@ -152,6 +156,7 @@ impl Markcenter {
             left: Vec::new(),
             window: window.window_handle(),
             navigation: Navigation::default(),
+            moving: false,
             new_document: None,
             find_bar: None,
             outside: Outside::default(),
@@ -305,6 +310,12 @@ fn layout_file() -> Option<PathBuf> {
 fn drafts() -> Drafts {
     let folder = dirs::data_local_dir().unwrap_or_default();
     Drafts::new(folder.join("markcenter").join("drafts"))
+}
+
+/// Where the app keeps the moves that are under way.
+fn moves() -> Journal {
+    let folder = dirs::data_local_dir().unwrap_or_default();
+    Journal::new(folder.join("markcenter").join("moves"))
 }
 
 /// Where the app keeps the copies of what is on other Machines.
@@ -571,7 +582,11 @@ fn on_key<A: Action>(
         // Once the window has handled the key.
         cx.defer(move |cx| {
             // Fails only once the window is gone.
-            let _ = window.update(cx, |_, window, cx| act(&app, window, cx));
+            let _ = window.update(cx, |_, window, cx| {
+                if !app.read(cx).moving {
+                    act(&app, window, cx);
+                }
+            });
         });
     });
 }
