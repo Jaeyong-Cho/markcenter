@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::io;
 use std::mem;
 
 use gpui_kit::assets::IconName;
@@ -311,12 +312,11 @@ impl Markcenter {
         let Some(vault) = self.opened_vault().map(Vault::local) else {
             return;
         };
-        // So that the trash gets what the user wrote, as far as it can be saved.
         let mut unsaved = BTreeSet::new();
         for document in self.edited_within(&path, cx) {
-            document.update(cx, |document, cx| document.save_now(cx));
+            document.update(cx, |document, cx| document.keep_now(cx));
             let document = document.read(cx);
-            if document.is_unsaved() {
+            if document.has_draft() {
                 unsaved.insert(document.document.path().to_owned());
             }
         }
@@ -346,8 +346,8 @@ impl Markcenter {
         if !unsaved.is_empty() {
             let documents = Vec::from_iter(unsaved).join(", ");
             description += &tr(
-                format!(" Changes that were not saved are lost: {documents}"),
-                format!(" 저장하지 못한 변경은 사라집니다: {documents}"),
+                format!(" Unsaved changes are lost: {documents}"),
+                format!(" 저장하지 않은 변경은 사라집니다: {documents}"),
             );
         }
         let app = cx.entity();
@@ -374,17 +374,35 @@ impl Markcenter {
         };
         let taken = self.take_within(&path, cx);
         let vault = Vault::local(&folder);
-        let deleted =
-            cx.background_spawn(async move { document::delete(&vault, &path, &drafts()) });
+        let edited = taken.edited.iter();
+        let edited: Vec<_> = edited.map(|open| open.read(cx).document.clone()).collect();
+        let deleted = cx.background_spawn({
+            let path = path.clone();
+            async move {
+                document::delete(&vault, &path, &drafts())?;
+                for document in edited {
+                    // It may have been kept again meanwhile.
+                    if let Err(error) = document.discard_draft() {
+                        eprintln!("{}: {error}", document.path());
+                    }
+                }
+                io::Result::Ok(())
+            }
+        });
         cx.spawn_in(window, async move |app, cx| {
             let deleted = deleted.await;
             // Fails only once the window is gone.
             let _ = app.update_in(cx, |app, window, cx| {
-                if let Err(error) = deleted {
-                    app.put_back(taken, cx);
-                    notify(not_deleted(), &error, window, cx);
+                let still_open = app.opened_vault() == Some(&folder);
+                match deleted {
+                    Ok(()) if still_open => app.unmark_within(&path),
+                    Ok(()) => {}
+                    Err(error) => {
+                        app.put_back(taken, cx);
+                        notify(not_deleted(), &error, window, cx);
+                    }
                 }
-                if app.opened_vault() == Some(&folder) {
+                if still_open {
                     app.refresh(None, cx);
                 }
             });
@@ -404,10 +422,13 @@ impl Markcenter {
         edited.cloned().collect()
     }
 
-    /// Closes what is at `path` or in that folder without saving it, so that nothing writes there
-    /// while it is deleted.
+    /// Closes what is at `path` or in that folder, and stops to keep its Drafts, so that none comes
+    /// back while it is deleted.
     fn take_within(&mut self, path: &str, cx: &mut Context<Self>) -> Taken {
         let edited = self.edited_within(path, cx);
+        for document in &edited {
+            document.update(cx, |document, _| document.stop_keeping());
+        }
         self.left.retain(|left| !edited.contains(left));
         let shown = matches!(&self.content, Content::Document { path: shown, .. } if is_within(shown, path));
         let content = shown.then(|| mem::replace(&mut self.content, Content::Nothing));
@@ -445,6 +466,9 @@ impl Markcenter {
             opened.document = Some(document);
             self.content = content;
             self.resume_update(cx);
+        }
+        for document in &taken.edited {
+            document.update(cx, |document, cx| document.keep(cx));
         }
         let open = self.open_editor().cloned();
         let left = taken.edited.into_iter();

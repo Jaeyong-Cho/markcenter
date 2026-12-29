@@ -207,7 +207,7 @@ fn a_draft_that_was_undone_is_not_kept() {
     assert_changed(document.save());
 
     document.set_source("a");
-    document.save().unwrap();
+    assert!(!document.keep().unwrap());
 
     let document = folders.open();
     assert_eq!(document.source(), "theirs");
@@ -266,22 +266,77 @@ fn a_save_by_the_app_is_no_change_outside() {
 }
 
 #[test]
-fn looking_for_a_conflict_finds_it_without_a_save() {
+fn keeping_a_draft_leaves_the_file_as_it_is() {
+    let folders = Folders::new("a\r\n");
+    let document = folders.open();
+
+    document.set_source("mine\n");
+    assert!(document.keep().unwrap());
+
+    assert_eq!(folders.read(), "a\r\n");
+    let document = folders.open();
+    assert!(document.has_draft());
+    assert_eq!(document.source(), "mine\n");
+    document.save().unwrap();
+    assert_eq!(folders.read(), "mine\r\n");
+    assert!(!folders.open().has_draft());
+}
+
+#[test]
+fn a_draft_is_kept_during_a_conflict_too() {
     let folders = Folders::new("a");
     let document = folders.open();
     document.set_source("mine");
-    document.find_conflict().unwrap();
+    folders.write("theirs");
+    conflict(&document);
+
+    document.set_source("mine, later");
+    assert!(document.keep().unwrap());
+
+    assert_eq!(folders.read(), "theirs");
+    let document = folders.open();
+    assert_eq!(document.source(), "mine, later");
+    assert_eq!(
+        document.find_conflict().unwrap(),
+        Some(Theirs::Text("theirs".into()))
+    );
+}
+
+#[test]
+fn a_draft_that_cannot_be_kept_can_still_be_saved() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    // Where the folder for Drafts would be.
+    fs::write(folders.drafts.path().join("drafts"), "").unwrap();
+    document.set_source("mine");
+    document.keep().unwrap_err();
+
+    document.save().unwrap();
+
+    assert_eq!(folders.read(), "mine");
+}
+
+#[test]
+fn looking_for_a_conflict_writes_nothing_to_the_file() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    assert_eq!(document.find_conflict().unwrap(), None);
     assert_eq!(folders.read(), "a");
 
     folders.write("theirs");
-    assert_changed(document.find_conflict());
+    let theirs = Some(Theirs::Text("theirs".into()));
+    assert_eq!(document.find_conflict().unwrap(), theirs);
     assert_eq!(folders.read(), "theirs");
-    // The Draft is kept.
-    assert_eq!(folders.open().source(), "mine");
 
     folders.write("a");
-    document.find_conflict().unwrap();
+    assert_eq!(document.find_conflict().unwrap(), None);
     assert_eq!(folders.read(), "a");
+    assert!(document.has_draft());
+
+    folders.write("mine");
+    assert_eq!(document.find_conflict().unwrap(), None);
+    assert!(!document.has_draft());
 }
 
 #[test]
@@ -289,7 +344,7 @@ fn a_document_without_a_draft_has_no_conflict() {
     let folders = Folders::new("a");
     let document = folders.open();
     folders.write("theirs");
-    document.find_conflict().unwrap();
+    assert_eq!(document.find_conflict().unwrap(), None);
 }
 
 #[test]
@@ -307,14 +362,22 @@ fn the_same_change_on_both_sides_is_no_conflict() {
 }
 
 #[test]
-fn keeping_mine_replaces_what_the_file_holds() {
+fn keeping_mine_has_the_next_save_replace_what_the_file_holds() {
     let folders = Folders::new("a");
     let document = folders.open();
     document.set_source("mine");
     folders.write("theirs");
     let theirs = conflict(&document);
 
-    document.keep_mine(&theirs).unwrap();
+    document.keep_mine(&theirs);
+    assert_eq!(document.find_conflict().unwrap(), None);
+    document.keep().unwrap();
+    assert_eq!(folders.read(), "theirs");
+
+    // The choice outlasts a restart.
+    let document = folders.open();
+    assert_eq!(document.find_conflict().unwrap(), None);
+    document.save().unwrap();
 
     assert_eq!(folders.read(), "mine");
     assert!(!folders.open().has_draft());
@@ -333,7 +396,8 @@ fn keeping_mine_spares_a_change_that_the_user_has_not_seen() {
     let theirs = conflict(&document);
     folders.write("newer");
 
-    assert_changed(document.keep_mine(&theirs));
+    document.keep_mine(&theirs);
+    assert_changed(document.save());
 
     assert_eq!(folders.read(), "newer");
     assert_eq!(folders.open().source(), "mine");
@@ -355,7 +419,10 @@ fn keeping_mine_brings_a_deleted_document_back_with_its_folder() {
     fs::remove_dir_all(dir.path().join("deep")).unwrap();
     let theirs = conflict(&document);
 
-    document.keep_mine(&theirs).unwrap();
+    document.keep_mine(&theirs);
+    assert_eq!(document.find_conflict().unwrap(), None);
+    assert!(!file.exists());
+    document.save().unwrap();
 
     assert_eq!(fs::read_to_string(file).unwrap(), "mine");
 }
@@ -369,7 +436,8 @@ fn keeping_mine_spares_a_document_that_came_back() {
     let theirs = conflict(&document);
     folders.write("theirs");
 
-    assert_changed(document.keep_mine(&theirs));
+    document.keep_mine(&theirs);
+    assert_changed(document.save());
 
     assert_eq!(folders.read(), "theirs");
 }
@@ -383,7 +451,8 @@ fn keeping_mine_does_not_replace_what_is_no_text() {
     fs::write(folders.file(), b"caf\xe9").unwrap();
     let theirs = conflict(&document);
 
-    assert_changed(document.keep_mine(&theirs));
+    document.keep_mine(&theirs);
+    assert_changed(document.save());
 
     assert_eq!(fs::read(folders.file()).unwrap(), b"caf\xe9");
 }
@@ -407,6 +476,35 @@ fn reading_theirs_leaves_the_draft_until_it_is_discarded() {
     theirs.set_source("theirs\nnew\n");
     theirs.save().unwrap();
     assert_eq!(folders.read(), "theirs\r\nnew\r\n");
+}
+
+/// As when the app keeps it while the user discards it.
+#[test]
+fn a_discarded_draft_is_not_kept_again() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    document.keep().unwrap();
+
+    document.discard_draft().unwrap();
+
+    assert!(!document.keep().unwrap());
+    assert!(!folders.open().has_draft());
+}
+
+/// As when the app stopped while it kept one.
+#[test]
+fn a_half_kept_draft_is_not_listed() {
+    let folders = Folders::new("a");
+    let vault = Vault::local(folders.vault.path()).id();
+    let document = folders.open();
+    document.set_source("mine");
+    document.keep().unwrap();
+    let kept = folders.drafts.path().join("drafts");
+    let file = fs::read_dir(&kept).unwrap().next().unwrap().unwrap();
+    fs::rename(file.path(), kept.join(".markcenter-1-0.tmp")).unwrap();
+
+    assert!(folders.drafts().documents(&vault).unwrap().is_empty());
 }
 
 /// So that they can be shown when their Documents are gone.
@@ -452,7 +550,7 @@ fn a_draft_that_can_neither_be_saved_nor_kept_says_so() {
     assert_eq!(document.source(), "mine");
 }
 
-/// As when the app quits during an automatic save.
+/// As when the user presses the key again before the last save ended.
 #[test]
 fn saves_at_the_same_time_end_with_the_last_text() {
     let folders = Folders::new("0");

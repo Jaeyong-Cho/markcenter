@@ -17,8 +17,27 @@ pub struct Document {
     /// The line break of new lines.
     line_break: &'static str,
     text: Mutex<String>,
-    /// Its text as last read or saved. Locked throughout a save, so that the next one waits.
-    base: Mutex<String>,
+    /// Locked throughout a save and while the Draft is kept, so that the next one waits.
+    base: Mutex<Base>,
+}
+
+/// What the Draft was made from.
+#[derive(Debug)]
+struct Base {
+    /// The text of the Document as last read or saved.
+    text: String,
+    /// Whether the user keeps the Draft although the file was deleted since. The next save creates
+    /// it anew.
+    deleted: bool,
+}
+
+impl Base {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            deleted: false,
+        }
+    }
 }
 
 /// A Draft that was not saved.
@@ -72,7 +91,7 @@ impl Document {
             drafts,
             line_break: line_break(&base),
             text: Mutex::new(text),
-            base: Mutex::new(base),
+            base: Mutex::new(Base::new(base)),
         }
     }
 
@@ -83,9 +102,40 @@ impl Document {
         Ok(text.map(|text| Self::new(vault, self.path.clone(), drafts, text.clone(), text)))
     }
 
-    /// Removes the Draft from this computer.
+    /// Goes back to the text as last read or saved, and removes the Draft from this computer.
     pub fn discard_draft(&self) -> io::Result<()> {
+        let base = lock(&self.base);
+        self.remove_draft()?;
+        // Else a `keep` that waits would bring it back.
+        lock(&self.text).clone_from(&base.text);
+        Ok(())
+    }
+
+    fn remove_draft(&self) -> io::Result<()> {
         self.drafts.discard(&self.vault.id(), &self.path)
+    }
+
+    /// Keeps the Draft on this computer, and returns whether there is one. Never writes to the
+    /// file.
+    pub fn keep(&self) -> io::Result<bool> {
+        let base = lock(&self.base);
+        let text = self.text();
+        let draft = base.text != text;
+        if draft {
+            self.keep_draft(&base, text)?;
+        } else {
+            self.remove_draft()?;
+        }
+        Ok(draft)
+    }
+
+    fn keep_draft(&self, base: &Base, text: String) -> io::Result<()> {
+        self.drafts.keep(&Draft {
+            vault: self.vault.id(),
+            document: self.path.clone(),
+            base: base.text.clone(),
+            text,
+        })
     }
 
     /// The path in its Vault.
@@ -132,12 +182,12 @@ impl Document {
     /// Where the `offset` of the file, as last read or saved, is in `text`. Waits for a save that is
     /// under way.
     pub fn from_file(&self, offset: usize) -> usize {
-        Edits::between(&lock(&self.base), &self.text()).moved(offset)
+        Edits::between(&lock(&self.base).text, &self.text()).moved(offset)
     }
 
     /// Whether there are changes that are not saved. Waits for a save that is under way.
     pub fn has_draft(&self) -> bool {
-        *lock(&self.base) != *lock(&self.text)
+        lock(&self.base).text != *lock(&self.text)
     }
 
     /// Whether the file holds something else than the text as last read or saved. Waits for a save
@@ -146,19 +196,22 @@ impl Document {
         self.is_other_than(&lock(&self.base))
     }
 
-    fn is_other_than(&self, base: &str) -> bool {
-        !matches!(self.vault.read(&self.path), Ok(Some(text)) if text == base)
+    fn is_other_than(&self, base: &Base) -> bool {
+        match self.vault.read(&self.path) {
+            Ok(Some(text)) => base.deleted || text != base.text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => !base.deleted,
+            _ => true,
+        }
     }
 
-    /// Whether the Draft, if there is one, is in a Conflict. Then keeps it on this computer, as a
-    /// save would. Never writes to the file.
-    pub fn find_conflict(&self) -> Result<(), Unsaved> {
+    /// What the file holds, when the Draft is in a Conflict. Never writes to the file.
+    pub fn find_conflict(&self) -> io::Result<Option<Theirs>> {
         let mut base = lock(&self.base);
         let text = self.text();
-        if *base == text || !self.is_other_than(&base) {
-            return Ok(());
+        if base.text == text || !self.is_other_than(&base) {
+            return Ok(None);
         }
-        self.not_saved(&mut base, text, SaveError::Changed)
+        self.theirs(&mut base, text)
     }
 
     /// Saves the Draft, if there is one. When that fails, keeps it on this computer.
@@ -166,76 +219,68 @@ impl Document {
         self.save_over(&mut lock(&self.base))
     }
 
-    /// Settles a Conflict with the Draft: saves it in place of `theirs`, which the user has seen.
-    /// Anything newer is a Conflict again.
-    pub fn keep_mine(&self, theirs: &Theirs) -> Result<(), Unsaved> {
+    /// Settles a Conflict with the Draft: the next save puts it in place of `theirs`, which the user
+    /// has seen. Anything newer is a Conflict again.
+    pub fn keep_mine(&self, theirs: &Theirs) {
         let mut base = lock(&self.base);
         match theirs {
-            Theirs::Text(theirs) => base.clone_from(theirs),
-            Theirs::Deleted => {
-                let text = self.text();
-                return match self.vault.restore(&self.path, &text) {
-                    Ok(()) => {
-                        self.saved(&mut base, text);
-                        Ok(())
-                    }
-                    Err(error) => self.not_saved(&mut base, text, error),
-                };
-            }
+            Theirs::Text(theirs) => *base = Base::new(theirs.clone()),
+            Theirs::Deleted => base.deleted = true,
             // There is no telling whether it is still the same.
             Theirs::NoText => {}
         }
-        self.save_over(&mut base)
     }
 
     /// Saves the text, but only over `base`.
-    fn save_over(&self, base: &mut String) -> Result<(), Unsaved> {
+    fn save_over(&self, base: &mut Base) -> Result<(), Unsaved> {
         // Only now, so that of several saves the last one has the last text.
         let text = self.text();
-        if *base != text
-            && let Err(error) = self.vault.save(&self.path, base, &text)
-        {
-            return self.not_saved(base, text, error);
-        }
-        self.saved(base, text);
-        Ok(())
+        let saved = if base.deleted {
+            self.vault.restore(&self.path, &text)
+        } else if base.text != text {
+            self.vault.save(&self.path, &base.text, &text)
+        } else {
+            Ok(())
+        };
+        let why = match saved {
+            Ok(()) => {
+                self.saved(base, text);
+                return Ok(());
+            }
+            Err(SaveError::Failed(error)) => Why::Failed(error),
+            Err(SaveError::Changed) => match self.theirs(base, text.clone()) {
+                Ok(Some(theirs)) => Why::Conflict(theirs),
+                Ok(None) => return Ok(()),
+                Err(error) => Why::Failed(error),
+            },
+        };
+        Err(Unsaved {
+            why,
+            not_kept: self.keep_draft(base, text).err(),
+        })
     }
 
-    fn saved(&self, base: &mut String, text: String) {
-        *base = text;
-        if let Err(error) = self.discard_draft() {
+    fn saved(&self, base: &mut Base, text: String) {
+        *base = Base::new(text);
+        if let Err(error) = self.remove_draft() {
             // Harmless as long as the file stays the same: `open` tries again.
             eprintln!("{}: {error}", self.path);
         }
     }
 
-    /// Keeps the `text` on this computer, unless the file turns out to hold it.
-    fn not_saved(&self, base: &mut String, text: String, error: SaveError) -> Result<(), Unsaved> {
-        let why = match error {
-            SaveError::Failed(error) => Why::Failed(error),
-            SaveError::Changed => match self.vault.read(&self.path) {
-                Ok(Some(theirs)) if theirs == text => {
-                    self.saved(base, text);
-                    return Ok(());
-                }
-                Ok(Some(theirs)) => Why::Conflict(Theirs::Text(theirs)),
-                Ok(None) => Why::Conflict(Theirs::NoText),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    Why::Conflict(Theirs::Deleted)
-                }
-                Err(error) => Why::Failed(error),
-            },
-        };
-        let kept = self.drafts.keep(&Draft {
-            vault: self.vault.id(),
-            document: self.path.clone(),
-            base: base.clone(),
-            text,
-        });
-        Err(Unsaved {
-            why,
-            not_kept: kept.err(),
-        })
+    /// What the file holds in place of `base`. `None` when that turns out to be the `text`, which
+    /// then counts as saved.
+    fn theirs(&self, base: &mut Base, text: String) -> io::Result<Option<Theirs>> {
+        match self.vault.read(&self.path) {
+            Ok(Some(theirs)) if theirs == text => {
+                self.saved(base, text);
+                Ok(None)
+            }
+            Ok(Some(theirs)) => Ok(Some(Theirs::Text(theirs))),
+            Ok(None) => Ok(Some(Theirs::NoText)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(Theirs::Deleted)),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -253,7 +298,7 @@ pub fn delete(vault: &Vault, path: &str, drafts: &Drafts) -> io::Result<()> {
 }
 
 /// Also after a panic elsewhere: the text in it is whole, and must not be lost.
-fn lock(text: &Mutex<String>) -> MutexGuard<'_, String> {
+fn lock<T>(text: &Mutex<T>) -> MutexGuard<'_, T> {
     text.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

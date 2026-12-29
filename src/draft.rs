@@ -1,4 +1,4 @@
-//! The Drafts kept on this computer because they could not be saved. Independent of GPUI.
+//! The Drafts, kept on this computer until they are saved. Independent of GPUI.
 
 use std::fs;
 use std::io;
@@ -49,8 +49,13 @@ impl Drafts {
         };
         let mut documents = Vec::new();
         for file in files {
+            let file = file?.path();
+            // One that is being kept, or was when the app stopped, has another name.
+            if file.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
             // One that cannot be read stays where it is.
-            let draft = fs::read(file?.path()).ok();
+            let draft = fs::read(file).ok();
             let draft = draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok());
             if let Some(draft) = draft
                 && draft.vault == vault
@@ -59,8 +64,6 @@ impl Drafts {
             }
         }
         documents.sort();
-        // One that is being kept is there twice.
-        documents.dedup();
         Ok(documents)
     }
 

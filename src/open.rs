@@ -218,7 +218,8 @@ impl Markcenter {
                         });
                         this.left.retain(|left| *left != document);
                         if draft {
-                            document.update(cx, |document, cx| document.save(cx));
+                            // Whatever became of the file since.
+                            document.update(cx, |document, cx| document.file_changed(cx));
                         }
                         Content::Document {
                             text,

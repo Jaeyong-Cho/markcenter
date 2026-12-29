@@ -13,10 +13,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markcenter::compare::{Edits, patch};
-use markcenter::document::{Document, Theirs, Unsaved, Why};
+use markcenter::document::{Document, Theirs};
 use markcenter::language::tr;
 use markcenter::link::Documents;
-use markcenter::vault::{Entry, Vault, add_documents, is_document};
+use markcenter::vault::{Entry, Vault, add_documents, is_document, is_within};
 use markcenter::view_text::ViewText;
 use markcenter::watch::{Changes, Watch, watch};
 
@@ -34,6 +34,8 @@ pub struct Outside {
     /// Whether the open Document changed while it was read.
     missed: bool,
     comparison: Option<Comparison>,
+    /// The paths of the Documents that have a Draft. `None` until the Vault is listed.
+    drafts: Option<HashSet<String>>,
     /// Replacing one of these stops it.
     _reports: Option<Task<()>>,
     listing: Option<Task<()>>,
@@ -163,18 +165,27 @@ impl Markcenter {
             let mut shown = entries.await?;
             let documents = shown.iter().filter(|entry| !entry.folder);
             let documents = Documents::new(documents.map(|entry| entry.path.clone()).collect());
-            match drafts().documents(&vault.id()) {
-                Ok(documents) => add_documents(&mut shown, documents),
-                Err(error) => eprintln!("The drafts cannot be listed: {error}"),
-            }
-            Ok((documents, shown))
+            let drafts = drafts().documents(&vault.id()).unwrap_or_else(|error| {
+                eprintln!("The drafts cannot be listed: {error}");
+                Vec::new()
+            });
+            add_documents(&mut shown, drafts.clone());
+            Ok((documents, shown, drafts))
         });
         self.outside.listing = Some(cx.spawn(async move |this, cx| {
             let listed = listed.await;
             // Fails only once the window is gone.
             let _ = this.update(cx, |this, cx| {
                 this.listing = match listed {
-                    Ok((documents, shown)) => {
+                    Ok((documents, shown, drafts)) => {
+                        // From then on, the open Documents tell.
+                        if this.outside.drafts.is_none() {
+                            this.outside.drafts = Some(drafts.into_iter().collect());
+                            let open = this.left.iter().chain(this.open_editor());
+                            for document in open.cloned().collect::<Vec<_>>() {
+                                this.mark_draft(&document, cx);
+                            }
+                        }
                         this.navigation.set_documents(documents);
                         this.find_backlinks(cx);
                         let is_listed = |show: &mut String| shown.iter().any(|it| it.path == *show);
@@ -196,6 +207,35 @@ impl Markcenter {
             && let Some(open) = self.open_editor().cloned()
         {
             open.update(cx, |open, cx| open.file_changed(cx));
+        }
+    }
+
+    /// Has the tree show whether the `document` has a Draft.
+    pub fn mark_draft(&mut self, document: &Entity<OpenDocument>, cx: &App) {
+        let open = document.read(cx);
+        if self.opened_vault().map(Vault::local).as_ref() != Some(open.document.vault()) {
+            return;
+        }
+        if let Some(drafts) = &mut self.outside.drafts {
+            let path = open.document.path();
+            if open.has_draft() {
+                drafts.insert(path.to_owned());
+            } else {
+                drafts.remove(path);
+            }
+        }
+    }
+
+    /// Whether the tree shows that the Document at `path` has a Draft.
+    pub fn is_marked(&self, path: &str) -> bool {
+        let drafts = self.outside.drafts.as_ref();
+        drafts.is_some_and(|drafts| drafts.contains(path))
+    }
+
+    /// No Draft is left of what was at `path` or in that folder.
+    pub fn unmark_within(&mut self, path: &str) {
+        if let Some(drafts) = &mut self.outside.drafts {
+            drafts.retain(|document| !is_within(document, path));
         }
     }
 
@@ -247,11 +287,12 @@ impl Markcenter {
                         return;
                     }
                     let state = open.read(cx);
-                    // What the user types in the meantime is a Draft, which its save looks after.
-                    if state.changes != changes
-                        || !(discard || state.is_saved())
-                        || state.is_composing(cx)
-                    {
+                    // What the user typed in the meantime is a Draft.
+                    if state.changes != changes || !(discard || state.is_saved()) {
+                        open.update(cx, |open, cx| open.file_changed(cx));
+                        return;
+                    }
+                    if state.is_composing(cx) {
                         open.update(cx, |open, _| open.look_later());
                         return;
                     }
@@ -290,6 +331,7 @@ impl Markcenter {
             Ok(Some(newer)) => newer,
             other => {
                 open.update(cx, |open, _| open.forget());
+                self.mark_draft(open, cx);
                 self.set_content(other.map_or_else(Content::Failed, |_| Content::NoText), cx);
                 self.refresh(None, cx);
                 return;
@@ -390,10 +432,12 @@ impl Markcenter {
     }
 
     /// Says that the open Document is in a Conflict, and lets the user settle it.
-    pub fn conflict_problem(&self, unsaved: &Unsaved, cx: &Context<Self>) -> Option<Div> {
-        let Why::Conflict(theirs) = &unsaved.why else {
-            return None;
-        };
+    pub fn conflict_problem(
+        &self,
+        theirs: &Theirs,
+        not_kept: Option<&io::Error>,
+        cx: &Context<Self>,
+    ) -> Div {
         let deleted = *theirs == Theirs::Deleted;
         let what = if deleted {
             tr(
@@ -415,11 +459,12 @@ impl Markcenter {
             )
         } else {
             tr(
-                "Nothing is saved to the file until you choose.",
-                "고를 때까지 파일에 저장하지 않습니다.",
+                "Nothing is saved to the file until you choose. If you keep yours, save it \
+                 afterwards.",
+                "고를 때까지 파일에 저장하지 않습니다. 내 것을 유지한 뒤에는 직접 저장하세요.",
             )
         };
-        let kept = match &unsaved.not_kept {
+        let kept = match not_kept {
             None => tr(
                 "Your changes are kept on this computer, also after a restart.",
                 "내 변경은 이 컴퓨터에 보관되어 앱을 다시 켜도 남아 있습니다.",
@@ -437,11 +482,7 @@ impl Markcenter {
             h_flex()
                 .gap_2()
                 .when(*theirs != Theirs::NoText, |buttons| {
-                    let label = if deleted {
-                        tr("Keep mine and restore the file", "내 것으로 파일 되살리기")
-                    } else {
-                        tr("Keep mine", "내 것 유지")
-                    };
+                    let label = tr("Keep mine", "내 것 유지");
                     buttons.child(Button::new("keep-mine").small().label(label).on_click(
                         cx.listener(|this, _, _, cx| {
                             if let Some(open) = this.open_editor().cloned() {
@@ -481,6 +522,6 @@ impl Markcenter {
                             })),
                     )
                 });
-        Some(problem(what, now.into(), kept, cx).child(buttons))
+        problem(what, now.into(), kept, cx).child(buttons)
     }
 }
