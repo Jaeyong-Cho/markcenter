@@ -1,3 +1,4 @@
+pub mod alignment;
 pub mod assist;
 pub mod compare;
 pub mod document;

@@ -285,3 +285,42 @@ fn a_box_is_checked_where_it_is_in_the_source() {
         assert_eq!(view.text, shown(&changed), "{before}");
     }
 }
+
+/// Clicks the box of `task` in the view of `before`, once the source is `after`. Returns that with
+/// the letter between the brackets replaced.
+fn clicked_late(before: &str, task: &str, after: &str) -> Option<String> {
+    let view = ViewText::of(before);
+    let mark = view.text.find(task).unwrap() + task.find('[').unwrap();
+    let at = view.box_in(mark..mark + 3, after)?;
+    let mut after = after.to_owned();
+    after.replace_range(at..at + 1, "x");
+    Some(after)
+}
+
+#[test]
+fn a_box_is_found_again_in_a_source_that_was_edited_since() {
+    let before = "# One\n\n- [ ] a\n- [ ] b\n\nend\n";
+    let click = |after| clicked_late(before, "- [ ] b", after);
+
+    let above = "# One\n\nmore\n\n- [ ] a\n- [ ] b\n\nend\n";
+    let checked = "# One\n\nmore\n\n- [ ] a\n- [x] b\n\nend\n";
+    assert_eq!(click(above).as_deref(), Some(checked));
+    let below = "# One\n\n- [ ] a\n- [ ] b\n\nend, or not\n";
+    let checked = "# One\n\n- [ ] a\n- [x] b\n\nend, or not\n";
+    assert_eq!(click(below).as_deref(), Some(checked));
+}
+
+#[test]
+fn a_box_in_a_line_that_was_edited_since_is_left_alone() {
+    let before = "- [ ] a\n- [ ] b\n- [ ] c\n";
+    let click = |after| clicked_late(before, "- [ ] b", after);
+
+    assert_eq!(click("- [ ] a\n- [ ] bb\n- [ ] c\n"), None);
+    assert_eq!(click("- [ ] a\n- [x] b\n- [ ] c\n"), None);
+    assert_eq!(click("- [ ] a\n- [ ] c\n"), None);
+    assert_eq!(click(""), None);
+    // The line starts or ends elsewhere.
+    assert_eq!(click("x- [ ] b\n- [ ] c\n"), None);
+    assert_eq!(clicked_late("- [ ] b", "- [ ] b", "x- [ ] b"), None);
+    assert_eq!(clicked_late("- [ ] b", "- [ ] b", "- [ ] bc"), None);
+}

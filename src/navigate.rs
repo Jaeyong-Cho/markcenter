@@ -2,6 +2,7 @@
 
 use std::io;
 use std::mem;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,11 +23,12 @@ use gpui_kit::*;
 use markcenter::heading::{Fragment, headings};
 use markcenter::history::History;
 use markcenter::language::tr;
+use markcenter::layout::Mode;
 use markcenter::link::{Destination, Documents, Lead, Place};
 use markcenter::view_text::heading_marked;
 
-use crate::editor::Mode;
 use crate::open::{Content, Listing, select};
+use crate::view_mode::{Scrolling, Spot};
 use crate::{Markcenter, media};
 
 actions!(markcenter, [Back, Forward]);
@@ -39,7 +41,7 @@ pub enum Position {
     /// An offset of the source.
     Source(usize),
     /// Where the user left the view.
-    Left(ListOffset),
+    Left(Spot),
 }
 
 /// A Document that the user left.
@@ -66,6 +68,11 @@ pub struct Navigation {
     reading: bool,
     /// Whether the rows of `text` are those of a Document before.
     stale_rows: bool,
+    /// What an edit did to the rows of `text`, which is not drawn yet: the rows that go, and how
+    /// many come in their place.
+    changed_rows: Option<(Range<usize>, usize)>,
+    /// The row that then is at the top, when that is known better than from the `changed_rows`.
+    top_row: Option<usize>,
     /// Goes to a line within a block. Replacing it stops it.
     scrolling: Option<Task<()>>,
 }
@@ -80,18 +87,23 @@ impl Navigation {
         self.documents.clone()
     }
 
-    /// Has the open Document go to the `position`, once its text is there.
-    pub fn go_next(&mut self, position: Position) {
-        self.going = Some(position);
+    /// Whether the open Document still has to go somewhere.
+    pub fn is_going(&self) -> bool {
+        self.going.is_some()
     }
 
-    /// Where the open Document goes, once its text is there.
-    pub fn next_position(&self) -> Option<Position> {
-        self.going.clone()
+    /// Has the open Document start at its top, once its text is there.
+    pub fn start_at_top(&mut self) {
+        self.going = Some(Position::Top);
     }
 
     pub fn is_reading(&self) -> bool {
         self.reading
+    }
+
+    /// Whether the rendered view was ever drawn. Only then it takes a text.
+    pub fn is_drawn(&self) -> bool {
+        self.drawn
     }
 
     /// The open Document is being read.
@@ -114,6 +126,7 @@ impl Navigation {
     ) -> Entity<TextViewState> {
         self.reading = false;
         self.stale_rows = true;
+        self.changed_rows = None;
         let (state, _) = self.text.get_or_insert_with(|| {
             let state = cx.new(|cx| TextViewState::markdown("", cx));
             let changes = cx.observe(&state, |app, _, cx| app.text_changed(cx));
@@ -129,6 +142,43 @@ impl Navigation {
             });
         }
         state.clone()
+    }
+
+    pub fn change_rows(&mut self, changed: (Range<usize>, usize), top: Option<usize>) {
+        self.changed_rows = Some(changed);
+        self.top_row = top;
+    }
+
+    /// Tells the `list` which rows changed, before it is drawn. It would go to the top when it finds
+    /// their number changed.
+    fn update_rows(&mut self, list: &ListState, count: usize) {
+        let (changed, mut row) = (self.changed_rows.take(), self.top_row.take());
+        if mem::take(&mut self.stale_rows) {
+            list.reset(count);
+            return;
+        }
+        let Some((rows, new)) = changed else {
+            return;
+        };
+        let top = list.logical_scroll_top();
+        // The view does it by itself when text was only added at the end.
+        if list.item_count() != count {
+            if list.item_count() + new == count + rows.len() {
+                list.splice(rows.clone(), new);
+                if rows.contains(&top.item_ix) {
+                    row = row.or(Some(top.item_ix.min(count.saturating_sub(1))));
+                }
+            } else {
+                // It was not drawn with those before.
+                list.reset(count);
+            }
+        }
+        if let Some(row) = row {
+            list.scroll_to(ListOffset {
+                item_ix: row,
+                ..top
+            });
+        }
     }
 }
 
@@ -201,19 +251,9 @@ impl Markcenter {
     /// Where the user is.
     fn stop(&self, cx: &App) -> Option<Stop> {
         let document = self.opened_document()?.to_owned();
-        if self.mode == Mode::Edit
-            && !self.navigation.reading
-            && let Some(caret) = self.open_editor().and_then(|open| open.read(cx).caret(cx))
-        {
-            let position = Position::Source(caret);
-            return Some(Stop { document, position });
-        }
-        let position = match (&self.navigation.going, &self.content) {
-            (Some(position), _) => position.clone(),
-            (None, Content::Document { text, .. }) => {
-                Position::Left(text.read(cx).list_state().logical_scroll_top())
-            }
-            _ => Position::Top,
+        let position = match &self.navigation.going {
+            Some(position) => position.clone(),
+            None => self.spot(cx).map_or(Position::Top, Position::Left),
         };
         Some(Stop { document, position })
     }
@@ -224,7 +264,8 @@ impl Markcenter {
         else {
             return;
         };
-        if !self.is_settled(cx) {
+        // The editor may show the Document although the view never did.
+        if self.navigation.reading || self.layout.mode != Mode::Edit && !self.is_settled(cx) {
             return;
         }
         let to = Destination::of_url(url);
@@ -272,7 +313,8 @@ impl Markcenter {
         media::not_opened(&problem, window, cx);
     }
 
-    fn text_changed(&mut self, cx: &mut Context<Self>) {
+    /// Once the rendered view is drawn first, or shows another text.
+    pub fn text_changed(&mut self, cx: &mut Context<Self>) {
         if !self.navigation.drawn {
             self.navigation.drawn = true;
             if let Content::Document { text, view, .. } = &self.content {
@@ -293,15 +335,27 @@ impl Markcenter {
     /// Once the open Document is parsed, and before it is drawn, shows which of its Links lead
     /// nowhere, and goes to where the user wants to be in it.
     pub fn settle(&mut self, cx: &mut Context<Self>) {
+        self.take_update(cx);
         if !self.is_settled(cx) {
             return;
         }
-        let Content::Document { text, .. } = &self.content else {
+        let Content::Document {
+            text,
+            view,
+            document,
+            changes,
+            ..
+        } = &self.content
+        else {
             return;
         };
+        let list = text.read(cx).list_state().clone();
+        self.navigation.update_rows(&list, view.row_count());
         let rendered = text.read(cx).rendered_text();
-        // The view cannot scroll while the editor is in its place.
-        if self.mode == Mode::Read
+        // `place_caret` does it while the editor is in the place of the view.
+        if self.layout.mode != Mode::Edit
+            // Else the view is of an earlier text.
+            && document.read(cx).changes == *changes
             && let Some(position) = self.navigation.going.take()
         {
             self.scroll_to(position, cx);
@@ -316,19 +370,22 @@ impl Markcenter {
 
     /// Puts the caret of the editor to where the user wants to be in the open Document.
     pub fn place_caret(&mut self, cx: &mut Context<Self>) {
-        let Content::Document {
-            view,
-            document,
-            changes,
-            ..
-        } = &self.content
+        let (
+            Content::Document {
+                view,
+                document,
+                changes,
+                ..
+            },
+            Some(going),
+        ) = (&self.content, self.navigation.going.clone())
         else {
             return;
         };
-        let editing = self.mode == Mode::Edit;
-        let at = match &self.navigation.going {
-            Some(Position::Source(at)) => Some(*at),
-            Some(Position::Heading(fragment)) => {
+        let at = match &going {
+            Position::Top => Some(0),
+            Position::Source(at) => Some(*at),
+            Position::Heading(fragment) => {
                 let open = document.read(cx);
                 let found = if open.changes == *changes {
                     fragment.find(&view.headings).map(|heading| heading.at)
@@ -338,19 +395,22 @@ impl Markcenter {
                     let headings = headings(&open.document.text());
                     fragment.find(&headings).map(|heading| heading.at)
                 };
-                if editing && found.is_none() {
+                if self.layout.mode == Mode::Edit && found.is_none() {
                     notify_no_heading(fragment, cx);
-                    self.navigation.going = Some(Position::Top);
-                    Some(0)
-                } else {
-                    found
                 }
+                Some(found.unwrap_or(0))
             }
-            Some(Position::Top) if editing => Some(0),
-            _ => None,
+            Position::Left(spot) => spot.caret,
         };
         if let Some(at) = at {
             document.update(cx, |document, cx| document.go_to(at, cx));
+        }
+        self.scrolling = Scrolling::default();
+        if self.layout.mode == Mode::Edit {
+            self.navigation.going = None;
+            if let Position::Left(spot) = going {
+                self.scrolling.place(spot);
+            }
         }
     }
 
@@ -360,15 +420,12 @@ impl Markcenter {
         };
         let text = text.clone();
         let list = text.read(cx).list_state().clone();
-        // Else the next draw does so, which loses the position.
-        if mem::take(&mut self.navigation.stale_rows) {
-            list.reset(view.row_count());
-        }
         let top = ListOffset::default();
         self.navigation.scrolling = None;
+        self.scrolling.follow_rendered();
         let at = match position {
-            Position::Left(offset) => {
-                list.scroll_to(offset);
+            Position::Left(spot) => {
+                self.scrolling.place(spot);
                 return;
             }
             Position::Top => None,

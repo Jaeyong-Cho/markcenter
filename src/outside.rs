@@ -21,7 +21,6 @@ use markcenter::view_text::ViewText;
 use markcenter::watch::{Changes, Watch, watch};
 
 use crate::editor::OpenDocument;
-use crate::navigate::Position;
 use crate::open::{Content, Listing, notify};
 use crate::problem::problem;
 use crate::{Markcenter, drafts, media};
@@ -139,7 +138,7 @@ impl Markcenter {
             open.update(cx, |open, cx| open.file_changed(cx));
         } else {
             // It could not be shown before.
-            self.navigation.go_next(Position::Top);
+            self.navigation.start_at_top();
             self.read_document(path, cx);
         }
     }
@@ -230,11 +229,8 @@ impl Markcenter {
         state.take_source(cx);
         let (document, changes) = (state.document.clone(), state.changes);
         let newer = cx.background_spawn(async move {
-            match Newer::than(&document) {
-                // As after a save by the app.
-                Ok(Some(newer)) if !discard && newer.document.text() == document.text() => None,
-                newer => Some(newer),
-            }
+            // Not after a save by the app.
+            (discard || document.is_changed_outside()).then(|| Newer::than(&document))
         });
         let window = self.window;
         self.outside.reading = Some(cx.spawn(async move |this, cx| {
@@ -296,37 +292,10 @@ impl Markcenter {
                 return;
             }
         };
-        let place = self.same_place(&newer, cx);
-        self.navigation.go_next(place);
-        let made_of = open.update(cx, |open, cx| {
+        open.update(cx, |open, cx| {
             open.replace(newer.document, &newer.source_edits, window, cx);
-            open.changes
         });
-        self.navigation.end_reading(&newer.view.text, cx);
-        if let Content::Document { view, changes, .. } = &mut self.content {
-            **view = newer.view;
-            *changes = made_of;
-        }
-        self.settle(cx);
-        cx.notify();
-    }
-
-    /// Where what is at the top of the rendered text is in the `newer` one.
-    fn same_place(&self, newer: &Newer, cx: &App) -> Position {
-        if let Some(position) = self.navigation.next_position() {
-            return position;
-        }
-        let Content::Document { text, view, .. } = &self.content else {
-            return Position::Top;
-        };
-        let mut top = text.read(cx).list_state().logical_scroll_top();
-        if let Some(start) = view.row_start(top.item_ix) {
-            let start = newer.edits.moved(view.to_source(start));
-            if let Some((row, _)) = newer.view.row_at(newer.view.from_source(start)) {
-                top.item_ix = row;
-            }
-        }
-        Position::Left(top)
+        self.show_edits(newer.view, newer.edits, cx);
     }
 
     /// Shows both sides of the Conflict of the open Document.

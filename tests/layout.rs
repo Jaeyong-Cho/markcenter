@@ -4,7 +4,7 @@
 use std::fs;
 
 use markcenter::language::Language;
-use markcenter::layout::{Layout, Opened, Panel, WindowSize};
+use markcenter::layout::{Layout, Mode, Opened, Panel, WindowSize};
 
 #[test]
 fn a_saved_layout_loads_again_from_a_directory_that_was_not_there() {
@@ -15,7 +15,11 @@ fn a_saved_layout_loads_again_from_a_directory_that_was_not_there() {
         height: 800.5,
     };
 
-    for window in [WindowSize::Maximized, WindowSize::Fullscreen, windowed] {
+    for (window, mode) in [
+        (WindowSize::Maximized, Mode::Read),
+        (WindowSize::Fullscreen, Mode::Edit),
+        (windowed, Mode::Both),
+    ] {
         let layout = Layout {
             left: Panel {
                 open: false,
@@ -27,6 +31,7 @@ fn a_saved_layout_loads_again_from_a_directory_that_was_not_there() {
             },
             language: Some(Language::Korean),
             window,
+            mode,
             opened: Some(Opened {
                 vault: "/home/me/notes".into(),
                 document: Some("문서/첫 글.md".into()),
@@ -56,6 +61,7 @@ fn both_panels_are_open_when_the_file_is_missing_or_malformed() {
         assert_eq!((layout.left, layout.right), (open, open));
         assert_eq!(layout.language, None);
         assert_eq!(layout.window, WindowSize::Maximized);
+        assert_eq!(layout.mode, Mode::Read);
         assert_eq!(layout.opened, None);
     }
 }

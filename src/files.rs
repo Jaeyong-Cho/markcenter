@@ -17,9 +17,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use markcenter::document;
 use markcenter::language::tr;
+use markcenter::layout::Mode;
 use markcenter::vault::{BadName, CreateError, Vault, document_path, is_within};
 
-use crate::editor::{Mode, OpenDocument};
+use crate::editor::OpenDocument;
 use crate::open::{Content, notify};
 use crate::{Markcenter, drafts};
 
@@ -288,8 +289,11 @@ impl Markcenter {
             // Fails only once the window is gone.
             let _ = window.update(cx, |_, window, cx| {
                 app.update(cx, |app, cx| {
-                    app.mode = Mode::Read;
-                    app.switch_mode(window, cx);
+                    if app.layout.mode == Mode::Read {
+                        app.set_mode(Mode::Edit, window, cx);
+                    } else {
+                        app.focus_source(window, cx);
+                    }
                 });
             });
         });
@@ -440,6 +444,7 @@ impl Markcenter {
         {
             opened.document = Some(document);
             self.content = content;
+            self.resume_update(cx);
         }
         let open = self.open_editor().cloned();
         let left = taken.edited.into_iter();
