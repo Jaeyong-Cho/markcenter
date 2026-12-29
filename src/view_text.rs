@@ -165,6 +165,11 @@ impl ViewText {
         self.blocks.len() + usize::from(self.footnotes_shown)
     }
 
+    /// Where the `row` of the view starts in `text`. `None` for that of the footnotes.
+    pub fn row_start(&self, row: usize) -> Option<usize> {
+        self.blocks.get(row).copied()
+    }
+
     /// The row of the view that shows what is at `offset` of `text`, and where that row starts.
     pub fn row_at(&self, offset: usize) -> Option<(usize, usize)> {
         if self.footnotes.iter().any(|note| note.contains(&offset)) {
@@ -173,6 +178,19 @@ impl ViewText {
         let row = self.blocks.partition_point(|start| *start <= offset);
         let row = row.checked_sub(1)?;
         Some((row, self.blocks[row]))
+    }
+
+    /// Has the box of a task look `checked`, or not, given where its `[ ]` or `[x]` is in `text`.
+    /// Returns where the letter between the brackets is in the source, for the same change there.
+    pub fn check(&mut self, mark: Range<usize>, checked: bool) -> Option<usize> {
+        // Another blank may be a line break of two letters.
+        if mark.len() != "[ ]".len() {
+            return None;
+        }
+        let at = mark.start + "[".len();
+        let letter = if checked { "x" } else { " " };
+        self.text.replace_range(at..at + 1, letter);
+        Some(self.to_source(at))
     }
 
     /// Where the text at `offset` of the source is in `text`. For what was rewritten, where that
