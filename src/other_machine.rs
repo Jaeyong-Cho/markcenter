@@ -165,7 +165,14 @@ impl Markcenter {
             .mr_2()
             .text_xs()
             .text_color(cx.theme().muted_foreground);
-        Some(note.child(tr("Read only until connected", "연결될 때까지 읽기 전용")))
+        Some(note.child(if self.is_being_repaired(cx) {
+            tr(
+                "Read only while links are repaired",
+                "링크를 고치는 동안 읽기 전용",
+            )
+        } else {
+            tr("Read only until connected", "연결될 때까지 읽기 전용")
+        }))
     }
 
     /// Says that what is shown of the open Vault may be old.

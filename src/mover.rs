@@ -1,6 +1,7 @@
 //! Renaming and moving Documents and folders, and following that in the window.
 
 use std::cell::Cell;
+use std::io;
 use std::mem;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,11 +15,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markcenter::document::Document;
 use markcenter::language::tr;
+use markcenter::remote::Problem;
 use markcenter::rename::{NotRepaired, Plan, Why};
 use markcenter::vault::{CreateError, Vault, document_path, is_document};
 
 use crate::editor::OpenDocument;
-use crate::files::why_not_created;
+use crate::files::{explain, why_not_created};
 use crate::open::Content;
 use crate::outside::Newer;
 use crate::{Markcenter, drafts, moves};
@@ -224,11 +226,13 @@ fn tell_not_repaired(not_repaired: &[NotRepaired], window: &mut Window, cx: &mut
     let lines: Vec<String> = names(not_repaired.iter().map(|it| {
         let why = match &it.why {
             Why::Changed => tr("changed meanwhile", "그사이 바뀜").to_owned(),
+            Why::Waiting => tr("waits for the connection", "연결을 기다림").to_owned(),
             Why::Failed(error) => error.to_string(),
         };
         format!("{}: {why}", it.document)
     }))
     .collect();
+    let waits = not_repaired.iter().any(|it| matches!(it.why, Why::Waiting));
     window.open_alert_dialog(cx, move |dialog, _, _| {
         dialog
             .title(tr(
@@ -240,6 +244,13 @@ fn tell_not_repaired(not_repaired: &[NotRepaired], window: &mut Window, cx: &mut
                 "옮기기는 끝났지만 다음 문서에는 예전 링크가 남아 있습니다:",
             ))
             .child(v_flex().gap_1().text_sm().children(lines.clone()))
+            .when(waits, |dialog| {
+                dialog.child(div().text_sm().child(tr(
+                    "Those that wait are repaired once the vault is connected, also after a \
+                     restart of the app.",
+                    "기다리는 문서는 Vault가 연결되면 고칩니다. 앱을 다시 켜도 마찬가지입니다.",
+                )))
+            })
             .ok_text(tr("Close", "닫기"))
     });
 }
@@ -261,6 +272,9 @@ impl Markcenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_change_items(window, cx) {
+            return;
+        }
         let name = path.rfind('/').map_or(0, |slash| slash + 1);
         let end = path[name..].rfind('.').filter(|_| !folder);
         let end = end.map_or(path.len(), |dot| name + dot);
@@ -325,9 +339,10 @@ impl Markcenter {
         if !self.keep_all(cx) {
             return Task::ready(Err(not_kept()));
         }
-        cx.background_spawn(async move {
+        // Another Machine can take long.
+        cx.background_spawn(smol::unblock(move || {
             Plan::new(&vault, &drafts(), &from, &to).map_err(|error| why_not_moved(&error))
-        })
+        }))
     }
 
     /// Carries out the `plan`, and has the window follow. Returns the Documents that were not
@@ -354,22 +369,11 @@ impl Markcenter {
             open.update(cx, |open, _| open.stop_keeping());
         }
         let old = open.as_ref().map(|open| open.read(cx).document.clone());
-        let moved = cx.background_spawn({
+        let moved = smol::unblock({
             let vault = vault.clone();
-            async move {
+            move || {
                 let not_repaired = plan.carry_out(&vault, &drafts(), &moves())?;
-                let newer = old.and_then(|old| {
-                    let path = plan.path(old.path());
-                    let new = Document::open(vault, path, drafts()).ok()??;
-                    let newer = Newer::between(&old, new);
-                    if old.path() != newer.document.path()
-                        // It may have been kept again meanwhile.
-                        && let Err(error) = old.discard_draft()
-                    {
-                        eprintln!("{}: {error}", old.path());
-                    }
-                    Some(newer)
-                });
+                let newer = old.and_then(|old| after_move(&plan, &vault, &old));
                 Ok((plan, not_repaired, newer))
             }
         });
@@ -386,6 +390,7 @@ impl Markcenter {
                             open.update(cx, |open, cx| open.keep(cx));
                         }
                         app.refresh(None, cx);
+                        app.outside.check();
                         app.look_at_file(cx);
                         return Err(why_not_moved(&error));
                     }
@@ -393,23 +398,38 @@ impl Markcenter {
                 if !still_open {
                     return Ok(not_repaired);
                 }
-                app.follow_move(Arc::new(plan), cx);
-                if let Some((open, newer)) = open.zip(newer) {
-                    app.show_moved(&open, newer, window, cx);
-                } else if concerned && let Some(path) = app.opened_document().map(str::to_owned) {
-                    // It is still being read, or cannot be shown.
-                    if !app.navigation.is_going() {
-                        app.navigation.start_at_top();
-                    }
-                    app.read_document(path, cx);
-                } else {
-                    app.look_at_file(cx);
-                }
+                app.go_on_after_move(plan, open.zip(newer), concerned, window, cx);
                 Ok(not_repaired)
             });
             // Fails only once the window is gone.
             followed.unwrap_or(Ok(Vec::new()))
         })
+    }
+
+    /// Has the window follow the move of the `plan`. When that `concerned` the open Document, `open` is
+    /// what it became, if it was read.
+    fn go_on_after_move(
+        &mut self,
+        plan: Plan,
+        open: Option<(Entity<OpenDocument>, Newer)>,
+        concerned: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_move(Arc::new(plan), cx);
+        // The system does not tell of it on another Machine.
+        self.outside.check();
+        if let Some((open, newer)) = open {
+            self.show_moved(&open, newer, window, cx);
+        } else if concerned && let Some(path) = self.opened_document().map(str::to_owned) {
+            // It is still being read, or cannot be shown.
+            if !self.navigation.is_going() {
+                self.navigation.start_at_top();
+            }
+            self.read_document(path, cx);
+        } else {
+            self.look_at_file(cx);
+        }
     }
 
     /// Looks for a change of the open Document that was reported during a move.
@@ -454,49 +474,211 @@ impl Markcenter {
         self.show_edits(newer.view, newer.edits, cx);
     }
 
-    /// Finishes a move in the `vault` during which the app stopped. Returns where the `document` is
-    /// now.
-    pub fn finish_move(
-        &self,
-        vault: &Vault,
-        document: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        if self.moving {
-            return document;
-        }
-        match moves().finish(vault, &drafts()) {
-            Ok(None) => document,
-            Ok(Some((plan, not_repaired))) => {
-                if !not_repaired.is_empty() {
-                    let window = self.window;
-                    cx.defer(move |cx| {
-                        // Fails only once the window is gone.
-                        let _ = window.update(cx, |_, window, cx| {
-                            tell_not_repaired(&not_repaired, window, cx);
-                        });
-                    });
+    /// Opens the `document` in the open Vault, where a move that is not finished put it.
+    pub fn open_after_move(&mut self, document: String, cx: &mut Context<Self>) {
+        let (Some(opened), Some(vault)) = (&mut self.layout.opened, self.vault.clone()) else {
+            return;
+        };
+        opened.document = Some(document.clone());
+        let path = smol::unblock({
+            let (vault, document) = (vault.clone(), document.clone());
+            move || moves().path(&vault, &document)
+        });
+        cx.spawn(async move |app, cx| {
+            let path = path.await.unwrap_or_else(|_| document.clone());
+            // Fails only once the window is gone.
+            let _ = app.update(cx, |app, cx| {
+                // Else the move is finished already, or the user went elsewhere.
+                if app.opened_vault() == Some(&vault) && app.opened_document() == Some(&document) {
+                    app.navigation.start_at_top();
+                    app.read_document(path, cx);
                 }
-                document.map(|document| plan.path(&document))
+            });
+        })
+        .detach();
+    }
+
+    fn finishing(&self) -> Option<&Finishing> {
+        let vault = self.opened_vault()?;
+        self.finishing.iter().find(|it| it.vault == *vault)
+    }
+
+    /// Whether a move in the open Vault is being finished.
+    pub fn is_finishing(&self) -> bool {
+        self.finishing().is_some()
+    }
+
+    /// Whether the open Document must stay as it is until that is done. One with a Draft is ready for
+    /// what becomes of its file.
+    pub fn is_being_repaired(&self, cx: &App) -> bool {
+        let Some(finishing) = self.finishing() else {
+            return false;
+        };
+        let Some(files) = &finishing.files else {
+            return true;
+        };
+        let listed = |open: &str| files.iter().any(|file| file == open);
+        self.opened_document().is_some_and(listed)
+            && !self
+                .open_editor()
+                .is_some_and(|open| open.read(cx).has_draft())
+    }
+
+    /// Finishes a move in the open Vault during which the app stopped or the connection was lost, in
+    /// the background, once the Vault is connected.
+    pub fn finish_move(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.opened_vault().cloned() else {
+            return;
+        };
+        if self.moving
+            || self.is_finishing()
+            || self.outside.move_failed
+            || !vault.is_connected()
+            || !moves().has(&vault)
+            || !self.keep_all(cx)
+        {
+            return;
+        }
+        self.finishing.push(Finishing {
+            vault: vault.clone(),
+            files: None,
+        });
+        let open = self.open_editor().cloned();
+        if let Some(open) = &open {
+            // Else its Draft comes back at the old path.
+            open.update(cx, |open, _| open.stop_keeping());
+        }
+        let old = open.as_ref().map(|open| open.read(cx).document.clone());
+        let resumed = smol::unblock({
+            let vault = vault.clone();
+            move || {
+                let resumed = moves().resume(&vault, &drafts())?;
+                io::Result::Ok(resumed.map(|(plan, not_repaired)| {
+                    let newer = old.and_then(|old| after_move(&plan, &vault, &old));
+                    (plan, not_repaired, newer)
+                }))
             }
-            Err(error) => {
-                // The next time the Vault is opened it is tried again.
-                eprintln!("A move cannot be finished: {error}");
-                document
+        });
+        let window = self.window;
+        cx.spawn(async move |app, cx| {
+            let resumed = resumed.await;
+            // Each of these fails only once the window is gone.
+            let plan = window.update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| app.resumed(&vault, open, resumed, window, cx))
+            });
+            let Ok(Ok(Some((mut plan, mut not_repaired)))) = plan else {
+                return;
+            };
+            let repaired = smol::unblock({
+                let vault = vault.clone();
+                move || plan.repair(&vault, &moves())
+            });
+            not_repaired.extend(repaired.await);
+            // The user was told when the connection was lost first.
+            not_repaired.retain(|it| !matches!(it.why, Why::Waiting));
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = app.update(cx, |app, cx| app.end_finishing(&vault, cx));
+                if !not_repaired.is_empty() {
+                    tell_not_repaired(&not_repaired, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The Drafts of the move to finish are moved. Returns the move, whose files are still to be
+    /// repaired, and the Documents whose Drafts were not.
+    fn resumed(
+        &mut self,
+        vault: &Vault,
+        open: Option<Entity<OpenDocument>>,
+        resumed: io::Result<Option<Resumed>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Plan, Vec<NotRepaired>)> {
+        let still_open = self.opened_vault() == Some(vault);
+        let resumed = resumed.unwrap_or_else(|error| {
+            eprintln!("A move cannot be finished: {error}");
+            // It is tried again once connected.
+            self.outside.move_failed |= still_open && Problem::of(&error).is_none();
+            None
+        });
+        let Some((plan, not_repaired, newer)) = resumed else {
+            if let Some(open) = &open {
+                open.update(cx, |open, cx| open.keep(cx));
+            }
+            self.end_finishing(vault, cx);
+            return None;
+        };
+        for finishing in &mut self.finishing {
+            if finishing.vault == *vault {
+                finishing.files = Some(plan.unrepaired());
             }
         }
+        if still_open {
+            // The user may have opened another Document meanwhile.
+            let open = open.filter(|open| self.open_editor() == Some(open));
+            let concerned = self.opened_document().is_some();
+            self.go_on_after_move(plan.clone(), open.zip(newer), concerned, window, cx);
+        }
+        Some((plan, not_repaired))
     }
+
+    fn end_finishing(&mut self, vault: &Vault, cx: &mut Context<Self>) {
+        self.finishing.retain(|it| it.vault != *vault);
+        if self.opened_vault() == Some(vault) {
+            self.outside.check();
+            self.look_at_file(cx);
+            self.save_waiting(cx);
+        }
+        cx.notify();
+    }
+}
+
+/// The move to finish, the Documents whose Drafts were not repaired, and what the open one became.
+type Resumed = (Plan, Vec<NotRepaired>, Option<Newer>);
+
+/// A move that is being finished in the background.
+pub struct Finishing {
+    vault: Vault,
+    /// The Documents whose files were still to be repaired when it went on. `None` while the Drafts are
+    /// moved.
+    files: Option<Vec<String>>,
+}
+
+/// What the `old` Document became by the move of the `plan`.
+fn after_move(plan: &Plan, vault: &Vault, old: &Document) -> Option<Newer> {
+    let path = plan.path(old.path());
+    let new = Document::open(vault.clone(), path, drafts()).ok()??;
+    let newer = Newer::between(old, new);
+    if old.path() != newer.document.path()
+        // It may have been kept again meanwhile.
+        && let Err(error) = old.discard_draft()
+    {
+        eprintln!("{}: {error}", old.path());
+    }
+    Some(newer)
 }
 
 fn why_not_moved(error: &CreateError) -> String {
     match error {
-        CreateError::Failed(error) if error.kind() == std::io::ErrorKind::NotFound => tr(
+        CreateError::Failed(error) if Problem::of(error).is_some() => tr(
+            format!(
+                "{} Should the move have begun, the app finishes it once connected again.",
+                explain(error)
+            ),
+            format!(
+                "{} 이미 옮기기 시작했다면 다시 연결된 뒤에 앱이 마무리합니다.",
+                explain(error)
+            ),
+        ),
+        CreateError::Failed(error) if error.kind() == io::ErrorKind::NotFound => tr(
             "Its file is no longer there. It was moved or deleted outside the app.",
             "파일이 더 이상 없습니다. 앱 밖에서 옮겨졌거나 지워졌습니다.",
         )
         .into(),
         CreateError::Failed(error)
-            if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied =>
         {
             tr(
                 format!("You may lack the permission, or a program has a file in it open. {error}"),

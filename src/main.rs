@@ -50,6 +50,7 @@ use markcenter::vault_list::VaultList;
 use editor::OpenDocument;
 use find_bar::FindBar;
 use finder::FindBy;
+use mover::Finishing;
 use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
 use outline::Outline;
@@ -87,6 +88,8 @@ struct Markcenter {
     navigation: Navigation,
     /// Whether the app moves something in the open Vault. Nothing else happens to it meanwhile.
     moving: bool,
+    /// The moves from before that are finished in the background, one for each Vault at most.
+    finishing: Vec<Finishing>,
     /// The path of a Document that was just created, until it is open.
     new_document: Option<String>,
     find_bar: Option<FindBar>,
@@ -158,6 +161,7 @@ impl Markcenter {
             window: window.window_handle(),
             navigation: Navigation::default(),
             moving: false,
+            finishing: Vec::new(),
             new_document: None,
             find_bar: None,
             outside: Outside::default(),

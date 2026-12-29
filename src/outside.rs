@@ -47,6 +47,8 @@ pub struct Outside {
     drafts: Option<HashSet<String>>,
     /// The move that the tree still has to follow.
     moved: Option<Arc<Plan>>,
+    /// Whether an earlier move cannot be finished. The next time the Vault is opened it is tried again.
+    pub move_failed: bool,
     /// Replacing one of these stops it.
     _reports: Option<Task<()>>,
     listing: Option<Task<()>>,
@@ -157,6 +159,7 @@ impl Markcenter {
         if mended {
             self.connected_again(cx);
         }
+        self.finish_move(cx);
         self.save_waiting(cx);
         if let Some(entries) = changes.entries {
             self.outside.listed = true;

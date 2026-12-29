@@ -2,8 +2,8 @@
 //! its files on this computer. Independent of GPUI.
 //!
 //! One connection stays open and runs a shell, which gets each request on its input. The other
-//! Machine needs only that shell, `find`, `cat` and `ls` or `stat`, and to save `cmp`, `cp`, `ln`,
-//! `mkdir`, `mv`, `rm` and `wc`.
+//! Machine needs only that shell, `find`, `cat` and `ls` or `stat`, and to change something `cmp`,
+//! `cp`, `df`, `ln`, `mkdir`, `mv`, `rm`, `rmdir` and `wc`.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,9 +26,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::draft::hash;
 use crate::language::tr;
+use crate::search::comparable;
 use crate::vault::{
-    Entry, MAX_BYTES, SaveError, Stamp, State, check_name, is_document, temporary_beside,
-    write_through,
+    CreateError, Entry, MAX_BYTES, SaveError, Stamp, State, check_name, is_document, is_within,
+    listed_among, temporary_beside, write_through,
 };
 
 /// Defines what the requests use, and prints the path of the user's own ignore rules.
@@ -40,6 +41,12 @@ const NOT_A_FILE: u8 = 45;
 const DENIED: u8 = 46;
 const CANNOT_LIST: u8 = 47;
 const CHANGED: u8 = 49;
+const TAKEN: u8 = 50;
+const GONE: u8 = 51;
+const REFUSED: u8 = 52;
+const INSIDE: u8 = 53;
+const OTHER_DISK: u8 = 54;
+const OUTSIDE: u8 = 55;
 
 /// How to reach a folder on another Machine, and where its copies go.
 #[derive(Clone, Debug)]
@@ -91,6 +98,9 @@ struct Kept {
     /// The saves that may have been cut off, by the names of what they write beside their files.
     #[serde(default)]
     cut_off: BTreeMap<String, String>,
+    /// The same of what was renamed, with the path before and the one after.
+    #[serde(default)]
+    cut_off_renames: BTreeMap<String, (String, String)>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -216,27 +226,30 @@ impl Remote {
 
     /// Looks at the Vault, and copies the Documents that changed.
     pub fn state(&self) -> io::Result<State> {
-        self.connected(true, |session, rules| {
-            let known = self.kept(|kept| kept.listing.clone()).unwrap_or_default();
-            let listing = self.list(session, rules, known.folders)?;
-            let before = self.kept(|kept| kept.clone());
-            let copied = self.copy_changed(session, &listing);
-            let gone = self.kept(|kept| {
-                if copied.is_ok() {
-                    kept.listing = Some(listing.clone());
-                }
-                kept.drop_gone()
-            });
-            if self.kept(|kept| *kept != before) {
-                self.save()?;
+        self.connected(true, |session, rules| self.look(session, rules))
+    }
+
+    fn look(&self, session: &mut Session, rules: &mut RuleFiles) -> io::Result<State> {
+        self.recover_renames(session)?;
+        let known = self.kept(|kept| kept.listing.clone()).unwrap_or_default();
+        let listing = self.list(session, rules, known.folders)?;
+        let before = self.kept(|kept| kept.clone());
+        let copied = self.copy_changed(session, &listing);
+        let gone = self.kept(|kept| {
+            if copied.is_ok() {
+                kept.listing = Some(listing.clone());
             }
-            for path in gone {
-                // It takes space at most.
-                let _ = self.copy(&path).parent().map(fs::remove_dir_all);
-            }
-            self.clean(session)?;
-            copied.map(|()| listing.state())
-        })
+            kept.drop_gone()
+        });
+        if self.kept(|kept| *kept != before) {
+            self.save()?;
+        }
+        for path in gone {
+            // It takes space at most.
+            let _ = self.copy(&path).parent().map(fs::remove_dir_all);
+        }
+        self.clean(session)?;
+        copied.map(|()| listing.state())
     }
 
     fn copy_changed(&self, session: &mut Session, listing: &Listing) -> io::Result<()> {
@@ -289,6 +302,234 @@ impl Remote {
         self.save()
     }
 
+    /// Has no item stay under the name that a rename gave it on the way, should it have been cut off.
+    fn recover_renames(&self, session: &mut Session) -> io::Result<()> {
+        let cut_off = self.kept(|kept| kept.cut_off_renames.clone());
+        if cut_off.is_empty() {
+            return Ok(());
+        }
+        for (name, (from, to)) in &cut_off {
+            let (from, to) = (operand_file(from), operand_file(to));
+            session.run(&format!("enter && recover {from} {to} {name}"))?;
+            self.kept(|kept| kept.cut_off_renames.remove(name));
+        }
+        self.save()
+    }
+
+    /// Has `work` change something for which it must not be asked twice. Only a connection that
+    /// was dead before is opened again. When it is lost later, the `Problem` leaves open whether the
+    /// change was made. Afterwards what is known of the Vault is up to date.
+    fn once<T>(
+        &self,
+        work: impl Fn(&mut Session, &mut RuleFiles) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let done = self.connected(false, |session, rules| {
+            session.run(":")?;
+            Ok(work(session, rules))
+        })?;
+        if done.as_ref().is_err_and(|it| Problem::of(it).is_some()) {
+            self.connected.store(false, Ordering::Relaxed);
+        }
+        done
+    }
+
+    /// Creates an empty Document or a folder at `path`, with the folders on the way that are missing.
+    pub fn create(&self, path: &str, folder: bool) -> Result<String, CreateError> {
+        let file = operand_file(path);
+        let kind = if folder { "folder" } else { "document" };
+        let (status, listed) = self.once(|session, rules| {
+            let (status, made) = session.run(&format!("enter && create {file} {kind}"))?;
+            if status != 0 {
+                return Ok((status, None));
+            }
+            // Only now, since the rules of git tell files from folders.
+            let listed = listed_among(&self.look(session, rules)?.entries, path);
+            if listed.is_none() {
+                let made = count(&made);
+                session.run(&format!("enter && uncreate {file} {made}"))?;
+                self.look(session, rules)?;
+            }
+            Ok((status, listed))
+        })?;
+        self.check_created(status, path)?;
+        listed.ok_or(CreateError::Ignored)
+    }
+
+    /// Whether the item at `from` can be at `to`, whose names are fine.
+    pub fn check_rename(&self, from: &str, to: &str) -> Result<(), CreateError> {
+        let request = format!("enter && may_rename {}", operands_to_rename(from, to));
+        let (status, _) = self.connected(false, |session, _| session.run(&request))?;
+        self.check_created(status, to)
+    }
+
+    /// Moves the item at `from` to `to`, whose names are fine.
+    pub fn rename(&self, from: &str, to: &str) -> Result<String, CreateError> {
+        let (status, listed) = self.once(|session, rules| {
+            let (status, made) = self.rename_only(session, from, to)?;
+            if status != 0 {
+                return Ok((status, None));
+            }
+            let listed = match self.look(session, rules) {
+                Ok(state) => listed_among(&state.entries, to),
+                // It is moved all the same, and what is known already says so.
+                Err(error) if Problem::of(&error).is_some() => Some(to.into()),
+                Err(error) => return Err(error),
+            };
+            if listed.is_none() {
+                let (status, _) = self.rename_only(session, to, from)?;
+                let (file, made) = (operand_file(to), count(&made));
+                session.run(&format!("enter && leave {file} {made}"))?;
+                self.look(session, rules)?;
+                return Ok((status, None));
+            }
+            Ok((status, listed))
+        })?;
+        let named = if status == GONE { from } else { to };
+        self.check_created(status, named)?;
+        listed.ok_or(CreateError::Ignored)
+    }
+
+    /// Without a look at the Vault afterwards. Returns the status, and what the request printed.
+    fn rename_only(&self, session: &mut Session, from: &str, to: &str) -> io::Result<(u8, String)> {
+        let name = temporary_name();
+        let paths = (from.to_owned(), to.to_owned());
+        self.kept(|kept| kept.cut_off_renames.insert(name.clone(), paths));
+        // Without it, the item may keep the name that it has on the way, if the other Machine and
+        // this app both stop now.
+        self.save()?;
+        let operands = operands_to_rename(from, to);
+        let answer = session.run(&format!("enter && rename {operands} {name}"))?;
+        self.kept(|kept| kept.cut_off_renames.remove(&name));
+        if answer.0 == 0 {
+            self.follow_rename(from, to);
+        }
+        self.save()?;
+        Ok(answer)
+    }
+
+    /// Moves what is known of the item at `from`, so that no copy has to be fetched again.
+    fn follow_rename(&self, from: &str, to: &str) {
+        let moved = |path: &str| Some(format!("{to}{}", path.strip_prefix(from)?));
+        self.kept(|kept| {
+            let within = |path: &String| is_within(path, from);
+            if let Some(listing) = &mut kept.listing {
+                for folder in listing.folders.iter_mut().filter(|path| within(path)) {
+                    *folder = moved(folder).unwrap_or_default();
+                }
+                let files = listing.files.extract_if(.., |path, _| within(path));
+                let files: Vec<_> = files.collect();
+                let files = files.into_iter();
+                listing
+                    .files
+                    .extend(files.filter_map(|(path, stamp)| Some((moved(&path)?, stamp))));
+            }
+            let copies: Vec<_> = kept.copies.extract_if(.., |path, _| within(path)).collect();
+            for (path, stamp) in copies {
+                let Some(new) = moved(&path) else {
+                    continue;
+                };
+                // One that cannot move is fetched again.
+                if self.move_copy(&path, &new).is_ok() {
+                    kept.copies.insert(new, stamp);
+                }
+            }
+        });
+    }
+
+    fn move_copy(&self, from: &str, to: &str) -> io::Result<()> {
+        let (old, new) = (self.copy(from), self.copy(to));
+        if let Some(folder) = new.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::rename(&old, new)?;
+        if let Some(folder) = old.parent() {
+            // It takes space at most.
+            let _ = fs::remove_dir_all(folder);
+        }
+        Ok(())
+    }
+
+    /// Deletes the item at `path` for good. The `path` leads to something within the Vault.
+    pub fn delete(&self, path: &str) -> io::Result<()> {
+        let (folder, name) = match path.rsplit_once('/') {
+            Some((folder, name)) => (format!("./{folder}"), name),
+            None => (".".into(), path),
+        };
+        let request = format!("enter && delete {} {}", quote(&folder), quote(name));
+        let status = self.once(|session, rules| {
+            let (status, _) = session.run_long(&request)?;
+            if status == 0 {
+                self.kept(|kept| {
+                    if let Some(listing) = &mut kept.listing {
+                        listing.folders.retain(|folder| !is_within(folder, path));
+                        listing.files.retain(|file, _| !is_within(file, path));
+                    }
+                });
+            }
+            match self.look(session, rules) {
+                Err(error) if status != 0 || Problem::of(&error).is_none() => Err(error),
+                _ => Ok(status),
+            }
+        })?;
+        match status {
+            0 => Ok(()),
+            GONE => Err(refusal(MISSING, path)),
+            REFUSED => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                tr(
+                    format!(
+                        "{} did not delete all of “{path}”. You may lack the permission.",
+                        self.place.host
+                    ),
+                    format!(
+                        "{}에서 “{path}”를 다 지우지 못했습니다. 권한이 없을 수 있습니다.",
+                        self.place.host
+                    ),
+                ),
+            )),
+            OUTSIDE => Err(io::Error::other(tr(
+                format!("“{path}” leads out of the vault, so it was left as it is."),
+                format!("“{path}”는 Vault 밖으로 이어져 그대로 두었습니다."),
+            ))),
+            status => Err(folder_refusal(status, &self.place)),
+        }
+    }
+
+    /// Why nothing got the name `path`, if so.
+    fn check_created(&self, status: u8, path: &str) -> Result<(), CreateError> {
+        let host = &self.place.host;
+        Err(match status {
+            0 => return Ok(()),
+            TAKEN => CreateError::Exists,
+            INSIDE => CreateError::Inside,
+            GONE => refusal(MISSING, path).into(),
+            REFUSED => CreateError::Failed(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                tr(
+                    format!("{host} does not let you change the folder of “{path}”."),
+                    format!("{host}에서 “{path}”의 폴더를 바꿀 권한이 없습니다."),
+                ),
+            )),
+            OTHER_DISK => CreateError::Failed(io::Error::new(
+                io::ErrorKind::CrossesDevices,
+                tr(
+                    format!("“{path}” is on another disk of {host}."),
+                    format!("“{path}”는 {host}의 다른 디스크에 있습니다."),
+                ),
+            )),
+            MISSING | NOT_A_FILE | DENIED => folder_refusal(status, &self.place).into(),
+            _ => CreateError::Failed(self.not_written(path)),
+        })
+    }
+
+    fn not_written(&self, path: &str) -> io::Error {
+        let host = &self.place.host;
+        io::Error::other(tr(
+            format!("{host} did not write “{path}”. It may lack the permission or the space."),
+            format!("{host}에서 “{path}”를 쓰지 못했습니다. 권한이나 공간이 없을 수 있습니다."),
+        ))
+    }
+
     /// Replaces the file at `path` by `text`, but only while it holds `base`. All in one request,
     /// which the shell runs only once it has all of it, so that a part of one does nothing. When the
     /// connection is lost, the `Problem` leaves open whether that was before or after.
@@ -326,7 +567,7 @@ impl Remote {
         request: impl Fn(&str) -> String,
     ) -> Result<(), SaveError> {
         let status = self.connected(false, |session, _| {
-            let name = format!(".markcenter-{:016x}", random());
+            let name = temporary_name();
             self.kept(|kept| kept.cut_off.insert(name.clone(), path.into()));
             // Without it, what is left stays there if the connection and this app both end now.
             let _ = self.save();
@@ -352,17 +593,7 @@ impl Remote {
             status @ (MISSING | NOT_A_FILE | DENIED) => {
                 Err(folder_refusal(status, &self.place).into())
             }
-            _ => Err(io::Error::other(tr(
-                format!(
-                    "{} did not write “{path}”. It may lack the permission or the space.",
-                    self.place.host
-                ),
-                format!(
-                    "{}에서 “{path}”를 쓰지 못했습니다. 권한이나 공간이 없을 수 있습니다.",
-                    self.place.host
-                ),
-            ))
-            .into()),
+            _ => Err(self.not_written(path).into()),
         }
     }
 
@@ -1035,6 +1266,26 @@ fn operand_file(path: &str) -> String {
     quote(&format!("./{path}"))
 }
 
+/// What the functions in `remote.sh` take of a rename.
+fn operands_to_rename(from: &str, to: &str) -> String {
+    let alike = if comparable(from) == comparable(to) {
+        "alike"
+    } else {
+        "different"
+    };
+    format!("{} {} {alike}", operand_file(from), operand_file(to))
+}
+
+/// How many folders a request said that it created.
+fn count(printed: &str) -> usize {
+    printed.parse().unwrap_or(0)
+}
+
+/// A hidden name on the other Machine, without its end.
+fn temporary_name() -> String {
+    format!(".markcenter-{:016x}", random())
+}
+
 /// A command that prints the `text` as it is.
 fn print(text: &str) -> String {
     /// Where `printf` is a program of its own, no system takes much more at once.
@@ -1342,6 +1593,23 @@ impl Session {
         self.length = request.len();
         // The end of the output tells when it fails.
         let _ = self.input.send(request.into_bytes());
+    }
+
+    /// Has the shell run the `request`. Returns its status and what it printed.
+    fn run(&mut self, request: &str) -> io::Result<(u8, String)> {
+        self.ask(request);
+        let mut printed = Vec::new();
+        let status = self.answer(&mut printed)?;
+        Ok((status, String::from_utf8_lossy(&printed).into_owned()))
+    }
+
+    /// Like `run`, for what can take long without a word. `ssh` notices a lost connection long before.
+    fn run_long(&mut self, request: &str) -> io::Result<(u8, String)> {
+        let usual = self.timeout;
+        self.timeout = usual * 20;
+        let answer = self.run(request);
+        self.timeout = usual;
+        answer
     }
 
     /// Like `answer`, for a request that takes long to send.

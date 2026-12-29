@@ -80,22 +80,26 @@ excludes() {
     done
 }
 
+# Sets `to` to where the symlink $1 leads.
+lead() {
+    # The dot keeps a line break at the end of the name. Not every POSIX system has `readlink`, and
+    # `ls` may print a `?` for a line break.
+    if to=$(readlink -n "$1" && echo .); then
+        to=${to%?}
+    else
+        to=$(ls -ld "$1" && echo .) || return 1
+        to=${to#*"$1 -> "}
+        to=${to%??}
+    fi
+}
+
 # Sets `file` to where the symlinks at $1 lead, so that they stay.
 follow() {
     file=$1
     steps=0
     while [ -h "$file" ]; do
         steps=$((steps + 1))
-        [ "$steps" -le 40 ] || return 1
-        # The dot keeps a line break at the end of the name. Not every POSIX system has `readlink`,
-        # and `ls` may print a `?` for a line break.
-        if to=$(readlink -n "$file" && echo .); then
-            to=${to%?}
-        else
-            to=$(ls -ld "$file" && echo .) || return 1
-            to=${to#*"$file -> "}
-            to=${to%??}
-        fi
+        [ "$steps" -le 40 ] && lead "$file" || return 1
         case $to in /*) file=$to ;; *) file=${file%/*}/$to ;; esac
     done
     # As `each` takes it.
@@ -170,6 +174,238 @@ clean() {
     follow "$1" && beside "$2" && rm -f "$new" "$old"
     return 0
 }
+
+# Whether something is at $1, be it a symlink that leads nowhere.
+there() {
+    [ -e "$1" ] || [ -h "$1" ]
+}
+
+# Prints what tells the item $1 from the others on its disk, also from one of the same name.
+number() {
+    ls -di "$1" | { read -r number _ && printf %s "$number"; }
+}
+
+# Prints the disk of the item $1.
+disk() {
+    df -P "$1" | { read -r _ && read -r name _ _ _ _ top && printf %s "$name $top"; }
+}
+
+# Why nothing could get the name $1.
+refused() {
+    there "$1" && return 50
+    [ -w "${1%/*}" ] && [ -x "${1%/*}" ] || return 52
+    return 48
+}
+
+# Creates the folders on the way to $1 that are missing. `made` counts them, and `deepest` is the
+# last one.
+parents() {
+    made=0
+    deepest=.
+    left=${1#./}
+    while :; do
+        case $left in */*) ;; *) return 0 ;; esac
+        deepest=$deepest/${left%%/*}
+        left=${left#*/}
+        if mkdir "$deepest"; then
+            made=$((made + 1))
+        elif [ ! -d "$deepest" ]; then
+            refused "$deepest"
+            why=$?
+            deepest=${deepest%/*}
+            unmake
+            return "$why"
+        fi
+    done
+}
+
+# Removes those folders, as far as they are still empty.
+unmake() {
+    while [ "$made" -gt 0 ]; do
+        rmdir "$deepest"
+        deepest=${deepest%/*}
+        made=$((made - 1))
+    done
+}
+
+# Creates the empty Document or the folder $1, as $2 says, if nothing has the name. Prints how many
+# folders on the way it created.
+create() {
+    parents "$1" || return
+    if [ "$2" = folder ]; then
+        mkdir "$1"
+    else
+        # `set -C` never opens a file that is there. Something else it might.
+        ! there "$1" && (set -C && : >"$1")
+    fi && printf %s "$made" && return
+    refused "$1"
+    why=$?
+    unmake
+    return "$why"
+}
+
+# Takes back the creation of $1 with $2 folders on the way, unless another program uses it already.
+uncreate() {
+    if [ -d "$1" ]; then
+        rmdir "$1"
+    elif [ ! -s "$1" ]; then
+        rm -f "$1"
+    fi
+    leave "$1" "$2"
+}
+
+# Removes the $2 folders that were created on the way to $1, as far as they are empty.
+leave() {
+    deepest=${1%/*}
+    made=$2
+    unmake
+}
+
+# Whether the item $1 can be at $2. `alike` as $3 says that the names differ at most in how they are
+# written. Then `rewrite` is set when the disk takes them for the same.
+may_rename() {
+    rewrite=
+    if [ -d "$1" ] && [ ! -h "$1" ]; then
+        # Not all folders on the way have to be there.
+        above=${2%/*}
+        until [ -d "$above" ]; do above=${above%/*}; done
+        moved=$(number "$1")
+        vault_number=$(number .)
+        (
+            cd -P "$above" || exit 1
+            while at=$(number .) && [ "$at" != "$moved" ]; do
+                [ "$at" != "$vault_number" ] && [ "$(pwd -P)" != / ] && cd .. || exit 1
+            done
+        ) && return 53
+    fi
+    there "$2" || return 0
+    [ "$3" = alike ] || return 50
+    # On other disks it is another item.
+    for item in "${2%/*}"/*; do
+        [ "$item" = "$2" ] && return 50
+    done
+    rewrite=yes
+}
+
+# Gives the item $1 the name $2 on the same disk, if nothing has it. $3 is free for use beside $1.
+place() {
+    there "$2" && return 50
+    [ -w "${1%/*}" ] || return 52
+    if [ -h "$1" ]; then
+        lead "$1" || return 48
+        old_lead=$to
+        # A stand-in, which takes the name or fails.
+        if ln -s "$old_lead" "$2"; then
+            [ -h "$2" ] && lead "$2" && [ "$to" = "$old_lead" ] && mv -f "$1" "$2" && return
+            # It went into a folder that just appeared.
+            [ -h "$2/${old_lead##*/}" ] && rm -f "$2/${old_lead##*/}"
+            return 50
+        fi
+        refused "$2"
+        return
+    fi
+    moved=$(number "$1") || return 48
+    # Unlike `mv`, it never replaces anything. No folder has links, and not every disk.
+    if [ ! -d "$1" ] && ln "$1" "$2"; then
+        if [ "$(number "$2")" != "$moved" ]; then
+            [ "$(number "$2/${1##*/}")" = "$moved" ] && rm -f "$2/${1##*/}"
+            return 50
+        fi
+        if ! mv -f "$1" "$3"; then
+            rm -f "$2"
+            return 52
+        fi
+        if [ "$(number "$3")" = "$moved" ]; then
+            rm -f "$3"
+        else
+            # Another program just saved it.
+            mv -f "$3" "$2"
+        fi
+        return 0
+    fi
+    [ "$(disk "$1")" = "$(disk "${2%/*}")" ] || return 54
+    # Nothing may come between these two: a file replaces another here.
+    there "$2" && return 50
+    if ! mv -f "$1" "$2"; then
+        refused "$2"
+        return
+    fi
+    if [ "$(number "$2/${1##*/}")" = "$moved" ]; then
+        # It went into a folder that just appeared.
+        mv -f "$2/${1##*/}" "$1"
+        return 50
+    fi
+}
+
+# Moves the item $1 to $2, with the folders on the way that are missing, and never replaces what is
+# there. $3 is as for `may_rename`, and $4 names what it writes on the way. Prints how many folders it
+# created.
+rename() {
+    there "$1" || return 51
+    may_rename "$1" "$2" "$3" || return
+    parents "$2" || return
+    aside=${1%/*}/$4.tmp
+    if [ -n "$rewrite" ]; then
+        # No program renames it to what the disk takes for itself.
+        if ! mv -f "$1" "$aside"; then
+            refused "$aside"
+            return
+        fi
+        place "$aside" "$2" "$aside.old" && return
+        why=$?
+        restore "$aside" "$1" "$4"
+        return "$why"
+    fi
+    place "$1" "$2" "$aside" && printf %s "$made" && return
+    why=$?
+    unmake
+    return "$why"
+}
+
+# Gives the item $1, which is aside, the name $2 again. When another program took that meanwhile, it
+# gets one with $3 in it: under a hidden one nobody would find it.
+restore() {
+    if ! there "$2"; then
+        mv -f "$1" "$2"
+    elif [ -d "$1" ]; then
+        mv -f "$1" "$2$3"
+    else
+        mv -f "$1" "$2$3.md"
+    fi
+}
+
+# Gives what the `rename` $3 of $1 to $2 left aside when it was cut off its name back.
+recover() {
+    aside=${1%/*}/$3.tmp
+    for left in "$aside" "$aside.old"; do
+        there "$left" || continue
+        if ! there "$2"; then
+            mv -f "$left" "$2"
+        elif [ "$(number "$left")" = "$(number "$2")" ]; then
+            rm -f "$left"
+        else
+            restore "$left" "$1" "$3"
+        fi
+    done
+    return 0
+}
+
+# Deletes the item $2 in the folder $1 of the Vault for good, with all that is in it.
+delete() (
+    # The dot keeps a line break at the end.
+    top=$(pwd -P && echo .)
+    top=${top%??}
+    cd -P "$1" || exit 51
+    here=$(pwd -P && echo .)
+    here=${here%??}
+    # Else a symlink on the way leads elsewhere. From here on none can.
+    [ "${here%/}" = "${top%/}${1#.}" ] || exit 55
+    there "./$2" || exit 51
+    # Of a symlink it removes only that.
+    rm -rf "./$2"
+    there "./$2" && exit 52
+    exit 0
+)
 
 # Prints the path of the user's own ignore rules.
 start() {

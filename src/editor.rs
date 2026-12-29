@@ -22,7 +22,6 @@ use markcenter::document::{Document, Theirs, Unsaved, Why};
 use markcenter::highlight;
 use markcenter::language::tr;
 use markcenter::layout::Mode;
-use markcenter::vault::Vault;
 
 use crate::Markcenter;
 use crate::editor_link::suggest_links;
@@ -411,7 +410,8 @@ impl OpenDocument {
     ) {
         self.replace(document, edits, window, cx);
         self.draft = self.document.has_draft();
-        self.waiting = waiting(&self.document);
+        let as_it_is = |waits| if waits { self.changes } else { usize::MAX };
+        self.waiting = self.document.waiting().map(as_it_is);
         self.touched |= self.draft;
         self.file_changed(cx);
     }
@@ -443,8 +443,8 @@ impl OpenDocument {
     }
 
     /// Saves in the background. Only for when the user asks: nothing else writes to the file. Unless
-    /// the Vault is `connected`, the text as it is now waits for that.
-    pub fn save(&mut self, connected: bool, cx: &mut Context<Self>) {
+    /// that can be done `now`, the text as it is waits for `save_waiting`.
+    pub fn save(&mut self, now: bool, cx: &mut Context<Self>) {
         if self.untouched() {
             return;
         }
@@ -452,7 +452,7 @@ impl OpenDocument {
         // The save finds a Conflict itself.
         self.looking = Task::ready(());
         self.document.ask_to_save();
-        if connected || self.document.waiting().is_none() {
+        if now || self.document.waiting().is_none() {
             self.start_save(self.changes, cx);
         } else {
             self.problem = None;
@@ -630,8 +630,8 @@ impl Markcenter {
     /// Saves the open Document, as the user asks for.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(document) = self.open_editor().cloned() {
-            let connected = self.opened_vault().is_some_and(Vault::is_connected);
-            document.update(cx, |document, cx| document.save(connected, cx));
+            let now = self.can_save();
+            document.update(cx, |document, cx| document.save(now, cx));
         }
     }
 

@@ -3,12 +3,15 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
+use std::mem;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::draft::{Draft, Drafts, Pending, hash};
+use crate::language::tr;
 use crate::relink::{Move, moved};
+use crate::remote::Problem;
 use crate::search::comparable;
 use crate::vault::{
     CreateError, Entry, SaveError, Vault, is_within, temporary_beside, write_through,
@@ -16,7 +19,7 @@ use crate::vault::{
 
 /// What it takes to rename or move a Document or folder so that every Link leads where it led.
 /// Nothing is changed until it is carried out.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     from: String,
     to: String,
@@ -29,7 +32,7 @@ pub struct Plan {
 }
 
 /// The file of a Document, by its path before the move.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct File {
     document: String,
     /// Its text when it was planned.
@@ -37,7 +40,7 @@ struct File {
     text: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Redraft {
     /// As it was kept when it was planned.
     old: Draft,
@@ -57,13 +60,16 @@ pub struct NotRepaired {
 pub enum Why {
     /// It was changed since the move was planned.
     Changed,
+    /// The connection to its Machine was lost. The journal keeps what is left to repair.
+    Waiting,
     Failed(io::Error),
 }
 
 impl Plan {
     /// Reads every Document of the `vault` for what changes when the item at `from` moves to `to`.
     pub fn new(vault: &Vault, drafts: &Drafts, from: &str, to: &str) -> Result<Self, CreateError> {
-        let entries = vault.entries()?;
+        // As they are now, also on another Machine.
+        let entries = vault.state()?.entries;
         let to = in_listed_folder(&entries, to);
         vault.check_rename(from, &to)?;
         let id = vault.id();
@@ -171,60 +177,108 @@ impl Plan {
     }
 
     /// Moves the item, then repairs the Links. Every file is whole at any time. On an error nothing
-    /// has changed. Returns the Documents that were not repaired.
+    /// has changed, unless it is a `Problem`: then the `journal` finds out once connected. Returns the
+    /// Documents that were not repaired.
     pub fn carry_out(
         &mut self,
         vault: &Vault,
         drafts: &Drafts,
         journal: &Journal,
     ) -> Result<Vec<NotRepaired>, CreateError> {
+        // One that cannot be read will never be finished.
+        if matches!(journal.load(vault), Ok(Some(_))) {
+            return Err(CreateError::Failed(io::Error::other(tr(
+                "An earlier move is not finished yet. Try again in a moment.",
+                "이전에 옮긴 것이 아직 끝나지 않았습니다. 잠시 뒤에 다시 시도하세요.",
+            ))));
+        }
         journal.begin(vault, self)?;
-        let renamed = vault.rename(&self.from, &self.to);
-        let not_repaired = renamed.map(|to| {
-            self.to = to;
-            self.repair(vault, drafts)
-        });
-        journal.end(vault);
+        match vault.rename(&self.from, &self.to) {
+            Ok(to) => self.to = to,
+            Err(CreateError::Failed(error)) if Problem::of(&error).is_some() => {
+                return Err(CreateError::Failed(error));
+            }
+            Err(error) => {
+                journal.end(vault);
+                return Err(error);
+            }
+        }
+        let mut not_repaired = self.repair_drafts(drafts);
+        not_repaired.extend(self.repair(vault, journal));
+        not_repaired.sort_by(|a, b| a.document.cmp(&b.document));
+        Ok(not_repaired)
+    }
+
+    /// Repairs and moves the Drafts, once the item is moved. This never waits for another Machine, and
+    /// from then on the user can go on with them.
+    fn repair_drafts(&mut self, drafts: &Drafts) -> Vec<NotRepaired> {
+        let mut not_repaired = Vec::new();
+        for draft in mem::take(&mut self.drafts) {
+            let mut pending = draft.pending;
+            // The app is about to save that. It is no Conflict, whether it arrives or not.
+            let same =
+                |file: &&File| file.document == draft.old.document && file.base == draft.old.base;
+            if let Some(file) = self.files.iter().find(same) {
+                pending.sent.push(file.text.clone());
+            }
+            let document = self.path(&draft.old.document);
+            let new = Draft {
+                document: document.clone(),
+                text: draft.text,
+                pending,
+                ..draft.old.clone()
+            };
+            let why = match replace(drafts, &draft.old, new) {
+                Ok(true) => continue,
+                Ok(false) => Why::Changed,
+                Err(error) => Why::Failed(error),
+            };
+            not_repaired.push(NotRepaired { document, why });
+        }
         not_repaired
     }
 
-    /// Repairs what is not repaired yet, once the item is moved.
-    fn repair(&self, vault: &Vault, drafts: &Drafts) -> Vec<NotRepaired> {
+    /// Repairs the files that are not repaired yet, once the item and the Drafts are moved. Can take
+    /// long. What a lost connection leaves stays in the `journal`.
+    pub fn repair(&mut self, vault: &Vault, journal: &Journal) -> Vec<NotRepaired> {
         let mut not_repaired = Vec::new();
-        let mut fail = |document: String, why| not_repaired.push(NotRepaired { document, why });
-        let mut saved = Vec::new();
-        for file in &self.files {
+        let mut files = mem::take(&mut self.files).into_iter();
+        for file in files.by_ref() {
             let document = self.path(&file.document);
-            match vault.save(&document, &file.base, &file.text) {
-                Ok(()) => saved.push(file),
+            let why = match vault.save(&document, &file.base, &file.text) {
+                Ok(()) => continue,
                 Err(SaveError::Changed) => match vault.read(&document) {
-                    Ok(Some(text)) if text == file.text => saved.push(file),
-                    _ => fail(document, Why::Changed),
+                    // Before the app stopped, or by a save without an answer.
+                    Ok(Some(text)) if text == file.text => continue,
+                    _ => Why::Changed,
                 },
-                Err(SaveError::Failed(error)) => fail(document, Why::Failed(error)),
-            }
-        }
-        for draft in &self.drafts {
-            // Only a file that was repaired is a new base. Else the next save would take the Draft
-            // for one of the text that it replaces.
-            let base = saved
-                .iter()
-                .find(|file| file.document == draft.old.document && file.base == draft.old.base);
-            let new = Draft {
-                document: self.path(&draft.old.document),
-                base: base.map_or(&draft.old.base, |file| &file.text).clone(),
-                text: draft.text.clone(),
-                vault: draft.old.vault.clone(),
-                pending: draft.pending.clone(),
+                Err(SaveError::Failed(error)) if Problem::of(&error).is_some() => {
+                    self.files.push(file);
+                    break;
+                }
+                Err(SaveError::Failed(error)) => Why::Failed(error),
             };
-            let document = new.document.clone();
-            match replace(drafts, &draft.old, new) {
-                Ok(true) => {}
-                Ok(false) => fail(document, Why::Changed),
-                Err(error) => fail(document, Why::Failed(error)),
-            }
+            not_repaired.push(NotRepaired { document, why });
         }
+        self.files.extend(files);
+        if self.files.is_empty() {
+            journal.end(vault);
+        } else if let Err(error) = journal.begin(vault, self) {
+            // The one from before does no harm: what is repaired stays so.
+            eprintln!("The move cannot be noted: {error}");
+        }
+        let waiting = self.unrepaired().into_iter().map(|document| NotRepaired {
+            document,
+            why: Why::Waiting,
+        });
+        not_repaired.extend(waiting);
         not_repaired
+    }
+
+    /// The Documents whose files are still to be repaired, by their paths after the move.
+    pub fn unrepaired(&self) -> Vec<String> {
+        let files = self.files.iter();
+        files.map(|file| self.path(&file.document)).collect()
     }
 
     /// The path of the item among the `entries` of the Vault, if it was moved. The disk may write
@@ -280,7 +334,7 @@ fn in_listed_folder(entries: &[Entry], path: &str) -> String {
 }
 
 /// The moves that are under way, each in a file of its own on this computer. One is left when the app
-/// stops in the middle.
+/// stops or the connection is lost in the middle.
 #[derive(Clone, Debug)]
 pub struct Journal {
     folder: PathBuf,
@@ -319,24 +373,49 @@ impl Journal {
         }
     }
 
-    /// Repairs what is left of a move in the `vault` during which the app stopped. Returns that move,
-    /// and the Documents that were not repaired. `None` when there is none, or it never began.
-    pub fn finish(
+    /// Whether a move in the `vault` is not finished.
+    pub fn has(&self, vault: &Vault) -> bool {
+        self.file(vault).exists()
+    }
+
+    fn load(&self, vault: &Vault) -> io::Result<Option<Plan>> {
+        match fs::read(self.file(vault)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            plan => Ok(Some(serde_json::from_slice(&plan?)?)),
+        }
+    }
+
+    /// Where the `document` is after a move that is not finished, as far as is known without waiting
+    /// for another Machine.
+    pub fn path(&self, vault: &Vault, document: &str) -> io::Result<String> {
+        let plan = self.load(vault)?;
+        let entries = vault.entries()?;
+        let path = plan.and_then(|mut plan| {
+            plan.to = plan.moved_to(&entries)?;
+            Some(plan.path(document))
+        });
+        Ok(path.unwrap_or_else(|| document.into()))
+    }
+
+    /// Goes on with a move in the `vault` during which the app stopped or the connection was lost.
+    /// Returns that move, whose files are still to `repair`, and the Documents whose Drafts were not
+    /// repaired. `None` when there is none, or it never began.
+    pub fn resume(
         &self,
         vault: &Vault,
         drafts: &Drafts,
     ) -> io::Result<Option<(Plan, Vec<NotRepaired>)>> {
-        let plan = match fs::read(self.file(vault)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            plan => plan?,
+        let Some(mut plan) = self.load(vault)? else {
+            return Ok(None);
         };
-        let mut plan: Plan = serde_json::from_slice(&plan)?;
-        let finished = plan.moved_to(&vault.entries()?).map(|to| {
-            plan.to = to;
-            let not_repaired = plan.repair(vault, drafts);
-            (plan, not_repaired)
-        });
-        self.end(vault);
-        Ok(finished)
+        let Some(to) = plan.moved_to(&vault.state()?.entries) else {
+            self.end(vault);
+            return Ok(None);
+        };
+        plan.to = to;
+        let not_repaired = plan.repair_drafts(drafts);
+        // The user may change the Drafts from now on.
+        self.begin(vault, &plan)?;
+        Ok(Some((plan, not_repaired)))
     }
 }

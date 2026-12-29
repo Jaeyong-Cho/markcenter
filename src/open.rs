@@ -25,7 +25,7 @@ use crate::navigate::{Navigation, Position};
 use crate::outline::Outline;
 use crate::outside::Outside;
 use crate::view_mode::ViewUpdate;
-use crate::{Markcenter, copies, drafts, media, vault_at};
+use crate::{Markcenter, copies, drafts, media, moves, vault_at};
 
 /// How far the tree of the open Vault is.
 pub enum Listing {
@@ -120,7 +120,6 @@ impl Markcenter {
     /// Opens the `vault`, and the `document` in it.
     pub fn open_vault(&mut self, vault: Vault, document: Option<String>, cx: &mut Context<Self>) {
         self.close_vault(cx);
-        let document = self.finish_move(&vault, document, cx);
         let Address { host, path } = vault.address();
         self.layout.opened = Some(Opened {
             host,
@@ -128,8 +127,10 @@ impl Markcenter {
             document: None,
         });
         self.vault = Some(vault.clone());
-        if let Some(document) = document {
-            self.open_document(document, cx);
+        match document {
+            Some(document) if moves().has(&vault) => self.open_after_move(document, cx),
+            Some(document) => self.open_document(document, cx),
+            None => {}
         }
         self.watch_vault(vault, cx);
     }
@@ -245,7 +246,7 @@ impl Markcenter {
                             // Whatever became of the file since.
                             document.update(cx, |document, cx| document.file_changed(cx));
                         }
-                        if this.opened_vault().is_some_and(Vault::is_connected) {
+                        if this.can_save() {
                             document.update(cx, |document, cx| document.save_waiting(cx));
                         }
                         Content::Document {

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use markcenter::backlink::Index;
 use markcenter::link::Documents;
 use markcenter::remote::{Problem, ProblemKind, forget_others};
-use markcenter::vault::{CreateError, Vault};
+use markcenter::vault::Vault;
 use markcenter::watch::{Changes, watch};
 use ssh::{Server, machines, script};
 
@@ -649,19 +649,4 @@ fn copies_of_what_is_gone_are_deleted() {
     assert!(other.file("c.md").exists());
     forget_others(&server.path("copies"), std::iter::empty()).unwrap();
     assert_eq!(all_files(&server.path("copies")), [] as [PathBuf; 0]);
-}
-
-#[test]
-fn nothing_is_created_or_deleted_on_another_machine_yet() {
-    let server = Server::new("");
-    server.write("notes/a.md", "a");
-    let vault = server.vault("~/notes");
-
-    let refused = |error: io::Error| assert_eq!(error.kind(), ErrorKind::Unsupported);
-    let Err(CreateError::Failed(error)) = vault.create_document("b.md") else {
-        panic!()
-    };
-    refused(error);
-    refused(vault.delete("a.md").unwrap_err());
-    assert_eq!(vault.read("a.md").unwrap().as_deref(), Some("a"));
 }

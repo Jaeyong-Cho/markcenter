@@ -70,10 +70,7 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
             h_flex()
                 .px_1()
                 .child(div().flex_1().min_w_0().child(switcher(this, cx)))
-                .children(
-                    (matches!(this.listing, Listing::Listed) && !this.is_elsewhere())
-                        .then(|| files::buttons(cx)),
-                ),
+                .children(matches!(this.listing, Listing::Listed).then(|| files::buttons(cx))),
         )
         .children(this.list_problem.as_ref().map(|error| {
             let file = this.vault_list.file.display();
