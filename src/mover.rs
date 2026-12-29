@@ -495,6 +495,14 @@ fn why_not_moved(error: &CreateError) -> String {
             "파일이 더 이상 없습니다. 앱 밖에서 옮겨졌거나 지워졌습니다.",
         )
         .into(),
+        CreateError::Failed(error)
+            if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            tr(
+                format!("You may lack the permission, or a program has a file in it open. {error}"),
+                format!("권한이 없거나, 다른 프로그램이 그 안의 파일을 열어 두었습니다. {error}"),
+            )
+        }
         error => why_not_created(error),
     }
 }

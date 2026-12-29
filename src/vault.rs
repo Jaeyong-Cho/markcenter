@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use ignore::{DirEntry, WalkBuilder};
 use serde::{Deserialize, Serialize};
@@ -407,7 +409,7 @@ impl Vault {
                 check_name(name).map_err(CreateError::Name)?;
             }
         }
-        if to != from && is_within(to, from) {
+        if is_inside(vault, from, to) {
             return Err(CreateError::Inside);
         }
         if vault.join(to).symlink_metadata().is_ok() && !differs_in_case(vault, from, to)? {
@@ -439,15 +441,13 @@ impl Vault {
         create_parents(vault, to, created)?;
         let [old, new] = [from, to].map(|path| vault.join(path));
         if differs_in_case(vault, from, to)? {
-            fs::rename(&old, &new)?;
+            patiently(|| fs::rename(&old, &new))?;
         } else {
-            rename_new(&old, &new).map_err(|error| match error.kind() {
+            patiently(|| rename_new(&old, &new)).map_err(|error| match error.kind() {
                 // What Windows says where something has the name.
                 io::ErrorKind::PermissionDenied if new.symlink_metadata().is_ok() => {
                     CreateError::Exists
                 }
-                // The disk may take two names for the same that differ.
-                io::ErrorKind::InvalidInput if old.is_dir() => CreateError::Inside,
                 _ => error.into(),
             })?;
         }
@@ -455,7 +455,7 @@ impl Vault {
         if let Some(listed) = listed(vault, to) {
             return Ok(listed);
         }
-        fs::rename(&new, &old)?;
+        patiently(|| fs::rename(&new, &old))?;
         Err(CreateError::Ignored)
     }
 
@@ -497,6 +497,18 @@ fn remove_created(created: &[PathBuf]) {
     }
 }
 
+/// Whether `to` is in the folder at `from`, by the rules of the disk, which may take two names that
+/// differ for the same.
+fn is_inside(vault: &Path, from: &str, to: &str) -> bool {
+    let to = vault.join(to);
+    // Not all folders on the way have to be there.
+    let folder = to.ancestors().skip(1).find_map(|it| it.canonicalize().ok());
+    let from = vault.join(from).canonicalize().ok();
+    folder
+        .zip(from)
+        .is_some_and(|(folder, from)| folder.starts_with(from))
+}
+
 /// Whether `to` only writes the name of the item at `from` in another way, which the disk takes for
 /// the same.
 fn differs_in_case(vault: &Path, from: &str, to: &str) -> io::Result<bool> {
@@ -517,6 +529,28 @@ fn differs_in_case(vault: &Path, from: &str, to: &str) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Does the `rename`. Windows refuses that of a folder while any program has something in it open,
+/// as virus scanners and the app itself do for a moment. A lack of permission looks the same there,
+/// and is returned in the end.
+fn patiently(rename: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    const PAUSE: Duration = Duration::from_millis(50);
+    if cfg!(windows) {
+        for _ in 0..10 {
+            match rename() {
+                Err(error)
+                    if error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(SHARING_VIOLATION) =>
+                {
+                    thread::sleep(PAUSE);
+                }
+                done => return done,
+            }
+        }
+    }
+    rename()
 }
 
 /// Renames `old` to `new`, and fails when that is there.
