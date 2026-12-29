@@ -13,7 +13,7 @@ use crate::{Markcenter, drafts};
 
 impl Markcenter {
     /// Whether the open Document can be changed. While its Machine cannot be reached, only one that
-    /// has changes: nobody knows what became of the others.
+    /// has a Draft: nobody knows what became of the others.
     pub fn can_edit(&self, cx: &App) -> bool {
         if self.is_being_repaired(cx) {
             return false;
@@ -24,7 +24,7 @@ impl Markcenter {
         let connected = self.opened_vault().is_some_and(Vault::is_connected);
         let open = self.open_editor();
         connected && self.outside.problem.is_none()
-            || open.is_some_and(|open| open.read(cx).was_changed())
+            || open.is_some_and(|open| open.read(cx).has_draft())
     }
 
     /// Whether a save in the open Vault can be done now.

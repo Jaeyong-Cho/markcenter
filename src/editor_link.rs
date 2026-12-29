@@ -118,6 +118,8 @@ impl Markcenter {
             // Fails only once the window is gone.
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.open_editor() == Some(&open) {
+                    // The click did not reach the editor.
+                    this.focus_source(window, cx);
                     this.follow_link(&to.to_url(), window, cx);
                 }
             });

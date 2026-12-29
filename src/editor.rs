@@ -113,11 +113,6 @@ impl OpenDocument {
         self.draft
     }
 
-    /// Whether there ever were changes.
-    pub fn was_changed(&self) -> bool {
-        self.touched
-    }
-
     /// Whether all is in the file or kept as a Draft.
     fn is_kept(&self) -> bool {
         self.kept == self.changes && self.not_kept.is_none()
@@ -539,7 +534,7 @@ impl OpenDocument {
         }
         if let Some(ended) = self.save_ended.take() {
             // Fails once it ended.
-            let _ = if self.document.vault().host().is_some() {
+            let _ = if self.document.vault().is_elsewhere() {
                 ended.recv_timeout(LAST_SAVE).ok()
             } else {
                 ended.recv().ok()
@@ -574,7 +569,11 @@ impl Markcenter {
     /// Shows the `content` in place of the Document that is open, whose Draft is kept.
     pub fn set_content(&mut self, content: Content, cx: &mut Context<Self>) {
         let left = self.open_editor().cloned();
+        let editor = left.as_ref().and_then(|left| left.read(cx).editor.clone());
         self.content = content;
+        if let Some(editor) = editor {
+            self.go_on_writing(editor, cx);
+        }
         if let Some(left) = left
             && self.open_editor() != Some(&left)
             && !left.read(cx).safe()
@@ -587,6 +586,20 @@ impl Markcenter {
         }
         self.find_backlinks(cx);
         cx.notify();
+    }
+
+    /// Has the user write in the open Document, if the `editor` of the one before had the focus.
+    fn go_on_writing(&self, editor: Entity<EditorState>, cx: &mut Context<Self>) {
+        let (app, window) = (cx.entity(), self.window);
+        cx.defer(move |cx| {
+            // Fails only once the window is gone.
+            let _ = window.update(cx, |_, window, cx| {
+                if editor.focus_handle(cx).is_focused(window) && app.read(cx).mode(cx) != Mode::Read
+                {
+                    app.update(cx, |app, cx| app.focus_source(window, cx));
+                }
+            });
+        });
     }
 
     /// Lets go of a Document that was left, once it is saved or kept as a Draft. Says so when that
@@ -663,6 +676,17 @@ impl Markcenter {
             cx.defer(quit);
             return;
         }
+        let open = self.open_editor().cloned();
+        let documents: Vec<_> = self.left.iter().cloned().chain(open).collect();
+        let lost = documents.iter().filter_map(|document| {
+            document.update(cx, |document, _| {
+                // The dialog says it. A notification would cover it.
+                document.failure_new = false;
+                (!document.is_kept()).then(|| document.document.path().to_owned())
+            })
+        });
+        let lost = Vec::from_iter(lost).join(", ");
+        window.clear_notifications(cx);
         let quit = Rc::new(quit);
         window.close_all_dialogs(cx);
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -671,10 +695,14 @@ impl Markcenter {
                 .confirm()
                 .title(tr("Quit and lose changes?", "종료하고 변경을 버릴까요?"))
                 .description(tr(
-                    "Some unsaved changes cannot be kept on this computer. They are lost when the \
-                     app quits.",
-                    "저장하지 않은 변경 중에 이 컴퓨터에 보관할 수 없는 것이 있습니다. 앱을 \
-                     종료하면 사라집니다.",
+                    format!(
+                        "Some unsaved changes cannot be kept on this computer. They are lost when \
+                         the app quits: {lost}"
+                    ),
+                    format!(
+                        "저장하지 않은 변경 중에 이 컴퓨터에 보관할 수 없는 것이 있습니다. 앱을 \
+                         종료하면 사라집니다: {lost}"
+                    ),
                 ))
                 .ok_text(tr("Quit", "종료"))
                 .ok_variant(ButtonVariant::Danger)

@@ -369,6 +369,12 @@ impl Documents {
         &self.paths
     }
 
+    /// Whether there is one at `path`.
+    pub fn lists(&self, path: &str) -> bool {
+        let same = self.by_name.get(&comparable(file_name(path)));
+        same.is_some_and(|same| same.iter().any(|document| document.path == path))
+    }
+
     /// Where a Link in the Document at `from` leads.
     pub fn lead(&self, from: &str, to: &Destination) -> Lead {
         match to {
