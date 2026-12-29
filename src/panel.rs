@@ -57,14 +57,15 @@ pub fn left(panel: Panel, body: Div, cx: &Context<Markcenter>) -> Option<Div> {
     Some(resizable(content, ResizeDrag::Left))
 }
 
-pub fn right(panel: Panel, cx: &Context<Markcenter>) -> Option<Div> {
+pub fn right(panel: Panel, body: Div, cx: &Context<Markcenter>) -> Option<Div> {
     let content = v_flex()
         .w(width(panel)?)
         .h_full()
         .border_l_1()
         .border_color(cx.theme().border)
         // Holds the Windows buttons.
-        .child(TitleBar::new());
+        .child(TitleBar::new())
+        .child(body);
     Some(resizable(content, ResizeDrag::Right))
 }
 

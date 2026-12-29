@@ -494,6 +494,7 @@ impl Markcenter {
             });
             self.left.push(left);
         }
+        self.find_backlinks(cx);
         cx.notify();
     }
 

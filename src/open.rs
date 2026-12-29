@@ -21,6 +21,7 @@ use markcenter::view_text::ViewText;
 
 use crate::editor::OpenDocument;
 use crate::navigate::{Navigation, Position};
+use crate::outline::Outline;
 use crate::outside::Outside;
 use crate::view_mode::ViewUpdate;
 use crate::{Markcenter, drafts, media};
@@ -84,6 +85,7 @@ impl Markcenter {
         self.layout.opened = None;
         self.set_content(Content::Nothing, cx);
         self.navigation = Navigation::default();
+        self.outline = Outline::default();
         self.reading = Task::ready(());
         self.listing = Listing::Loading;
         self.outside = Outside::default();
@@ -143,10 +145,10 @@ impl Markcenter {
     }
 
     /// Opens the Document at `path`, selects it in the tree, and scrolls to the offset `at` of its
-    /// text.
+    /// file.
     pub fn open_found(&mut self, path: String, at: Option<usize>, cx: &mut Context<Self>) {
         let item = SharedString::new(&*path);
-        self.visit(path, at.map_or(Position::Top, Position::Source), cx);
+        self.visit(path, at.map_or(Position::Top, Position::InFile), cx);
         self.tree.update(cx, |tree, cx| select(tree, &item, cx));
     }
 
@@ -178,6 +180,7 @@ impl Markcenter {
             None => (None, 0),
         };
         let drafts = drafts();
+        let place = self.navigation.place_in_file();
         let text = cx.background_spawn({
             let path = path.clone();
             async move {
@@ -190,7 +193,8 @@ impl Markcenter {
                 };
                 let view = ViewText::of(&document.text());
                 let draft = document.has_draft();
-                Ok(Some((view, document, draft)))
+                let at = place.map(|at| document.from_file(at));
+                Ok(Some((view, document, draft, at)))
             }
         });
         self.reading = cx.spawn(async move |this, cx| {
@@ -198,7 +202,10 @@ impl Markcenter {
             // Fails only once the window is gone.
             let _ = this.update(cx, |this, cx| {
                 let content = match text {
-                    Ok(Some((view, document, draft))) => {
+                    Ok(Some((view, document, draft, at))) => {
+                        if let Some(at) = at {
+                            this.navigation.start_at(at);
+                        }
                         media::refresh_images(cx);
                         let text = this.navigation.end_reading(&view.text, cx);
                         let document = edited.unwrap_or_else(|| {

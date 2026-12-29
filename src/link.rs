@@ -55,6 +55,54 @@ pub(crate) fn links_in(source: &str, root: &Node) -> Vec<Link> {
     links
 }
 
+/// The Links of a Document, each with where a reader sees it. For one through a definition that is
+/// every reference to it, or the definition itself without any.
+pub(crate) fn places(source: &str) -> Vec<(Link, Range<usize>)> {
+    let Some(root) = parse(source) else {
+        return Vec::new();
+    };
+    let (mut definitions, mut references) = (HashMap::new(), Vec::new());
+    definitions_and_references(&root, &mut definitions, &mut references);
+    let mut seen: HashMap<usize, Vec<Range<usize>>> = HashMap::new();
+    for (name, place) in references {
+        if let Some(definition) = definitions.get(name) {
+            seen.entry(*definition).or_default().push(place);
+        }
+    }
+    let mut places = Vec::new();
+    for link in links_in(source, &root) {
+        let seen = seen.remove(&link.range.start);
+        let seen = seen.unwrap_or_else(|| vec![link.range.clone()]);
+        places.extend(seen.into_iter().map(|place| (link.clone(), place)));
+    }
+    places.sort_by_key(|(_, place)| place.start);
+    places
+}
+
+/// Where the definition of each name starts, and where each reference with its name is.
+fn definitions_and_references<'a>(
+    node: &'a Node,
+    definitions: &mut HashMap<&'a str, usize>,
+    references: &mut Vec<(&'a str, Range<usize>)>,
+) {
+    match (node, range(node)) {
+        (Node::Definition(definition), Some(range)) => {
+            // Of several with the same name the first holds.
+            definitions
+                .entry(&definition.identifier)
+                .or_insert(range.start);
+        }
+        (Node::LinkReference(reference), Some(range)) => {
+            references.push((&reference.identifier, range));
+        }
+        _ => {
+            for child in node.children().into_iter().flatten() {
+                definitions_and_references(child, definitions, references);
+            }
+        }
+    }
+}
+
 /// Where the Link at the `offset` of the `source` leads, also when a definition tells that.
 pub fn link_at(source: &str, offset: usize) -> Option<Destination> {
     let root = parse(source)?;
