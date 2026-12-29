@@ -123,16 +123,23 @@ impl Markcenter {
         else {
             return;
         };
-        // Else the box may be elsewhere in the source by now.
-        if document.read(cx).changes != *changes {
-            return;
-        }
-        let Some(at) = view.check(task.marker_range(), task.checked()) else {
+        let open = document.read(cx);
+        let at = if open.changes == *changes {
+            let at = view.check(task.marker_range(), task.checked());
+            if at.is_some() {
+                text.update(cx, |text, cx| text.set_text(&view.text, cx));
+                // The view has this one already.
+                *changes += 1;
+            }
+            at
+        } else {
+            // The view follows what is typed only after a pause.
+            open.take_source(cx);
+            view.box_in(task.marker_range(), &open.document.text())
+        };
+        let Some(at) = at else {
             return;
         };
-        text.update(cx, |text, cx| text.set_text(&view.text, cx));
-        // The view has this one already.
-        *changes += 1;
         let app = cx.weak_entity();
         let letter = if task.checked() { "x" } else { " " };
         document.update(cx, |document, cx| {

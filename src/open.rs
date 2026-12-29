@@ -21,6 +21,7 @@ use markcenter::view_text::ViewText;
 
 use crate::editor::OpenDocument;
 use crate::navigate::{Navigation, Position};
+use crate::view_mode::ViewUpdate;
 use crate::{Markcenter, drafts, media};
 
 /// How far the tree of the open Vault is.
@@ -42,6 +43,8 @@ pub enum Content {
         document: Entity<OpenDocument>,
         /// The `changes` of the `document` that the `view` was made of.
         changes: usize,
+        /// The next `view`.
+        update: ViewUpdate,
     },
     /// No UTF-8 or too long.
     NoText,
@@ -214,6 +217,7 @@ impl Markcenter {
                             view: Box::new(view),
                             document,
                             changes,
+                            update: ViewUpdate::default(),
                         }
                     }
                     Ok(None) => Content::NoText,
@@ -225,6 +229,8 @@ impl Markcenter {
                 }
                 this.place_caret(cx);
                 this.settle(cx);
+                // Typed while it was read.
+                this.follow_changes(cx);
             });
         });
         cx.notify();

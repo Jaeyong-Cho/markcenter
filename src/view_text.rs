@@ -5,10 +5,13 @@
 //! heading. So the source is rewritten for it, with a way back from each place in the result.
 //! Everything else stays as it is.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::iter;
 use std::ops::Range;
 
 use markdown::mdast::Node;
 
+use crate::alignment::Alignment;
 use crate::heading::{Heading, headings_in};
 use crate::link::{Destination, Link, as_standard, links_in};
 use crate::parse::{parse, range};
@@ -98,16 +101,20 @@ impl Callout {
 #[derive(Default)]
 pub struct ViewText {
     pub text: String,
+    source: String,
     /// What was rewritten: where it is in the source, and in `text`. In order.
     rewritten: Vec<(Range<usize>, Range<usize>)>,
     pub headings: Vec<Heading>,
     pub links: Vec<Link>,
+    pub alignment: Alignment,
     /// Where each block starts in `text`, without the footnotes.
     blocks: Vec<usize>,
     /// Where they are in `text`.
     footnotes: Vec<Range<usize>>,
     /// Whether something refers to one. The view puts those together in one last row.
     footnotes_shown: bool,
+    /// Tells the content of each row from that of others.
+    contents: Vec<u64>,
 }
 
 impl ViewText {
@@ -115,7 +122,10 @@ impl ViewText {
         let Some(root) = parse(source) else {
             return Self {
                 text: source.into(),
+                source: source.into(),
                 blocks: vec![0],
+                alignment: Alignment::new(source, &[0]),
+                contents: vec![hash(source)],
                 ..Self::default()
             };
         };
@@ -133,12 +143,32 @@ impl ViewText {
         text += &source[copied..];
         let mut view = Self {
             text,
+            source: source.into(),
             rewritten,
             headings,
             links,
             ..Self::default()
         };
         view.find_rows(&root, true);
+        let mut rows: Vec<usize> = view.blocks.iter().map(|at| view.to_source(*at)).collect();
+        if view.footnotes_shown {
+            // Most stand at the end. The rest have no lines beside their row.
+            let last = rows.last().copied().unwrap_or_default();
+            let first = view
+                .footnotes
+                .first()
+                .map(|note| view.to_source(note.start));
+            rows.push(first.filter(|at| *at > last).unwrap_or(source.len() + 1));
+        }
+        view.alignment = Alignment::new(source, &rows);
+        let blocks = root.children().into_iter().flatten();
+        let blocks = blocks.filter(|block| !matches!(block, Node::FootnoteDefinition(_)));
+        // Of the source: in `text`, headings are numbered.
+        view.contents = blocks
+            .filter_map(range)
+            .map(|block| hash(&source[block]))
+            .chain(view.footnotes_shown.then_some(0))
+            .collect();
         view
     }
 
@@ -170,6 +200,17 @@ impl ViewText {
         self.blocks.get(row).copied()
     }
 
+    /// The rows of this view that are not in the `new` one, and how many are there in their place.
+    pub fn changed_rows(&self, new: &Self) -> (Range<usize>, usize) {
+        let (old, new) = (&self.contents, &new.contents);
+        let same = |(old, new): &(&u64, &u64)| old == new;
+        let before = iter::zip(old, new).take_while(same).count();
+        let after = iter::zip(old[before..].iter().rev(), new[before..].iter().rev())
+            .take_while(same)
+            .count();
+        (before..old.len() - after, new.len() - after - before)
+    }
+
     /// The row of the view that shows what is at `offset` of `text`, and where that row starts.
     pub fn row_at(&self, offset: usize) -> Option<(usize, usize)> {
         if self.footnotes.iter().any(|note| note.contains(&offset)) {
@@ -183,14 +224,39 @@ impl ViewText {
     /// Has the box of a task look `checked`, or not, given where its `[ ]` or `[x]` is in `text`.
     /// Returns where the letter between the brackets is in the source, for the same change there.
     pub fn check(&mut self, mark: Range<usize>, checked: bool) -> Option<usize> {
-        // Another blank may be a line break of two letters.
-        if mark.len() != "[ ]".len() {
-            return None;
-        }
-        let at = mark.start + "[".len();
+        let at = in_box(mark)?;
         let letter = if checked { "x" } else { " " };
         self.text.replace_range(at..at + 1, letter);
-        Some(self.to_source(at))
+        let at = self.to_source(at);
+        self.source.replace_range(at..at + 1, letter);
+        Some(at)
+    }
+
+    /// Where the letter in the box of a task is in `now`, to which the source was edited since. The
+    /// box is given as to `check`. `None` when its line is not among those before or after the edit.
+    pub fn box_in(&self, mark: Range<usize>, now: &str) -> Option<usize> {
+        let at = self.to_source(in_box(mark)?);
+        let start = self.source[..at]
+            .rfind('\n')
+            .map_or(0, |line_break| line_break + 1);
+        let same = |(old, new): &(u8, u8)| old == new;
+        let before = iter::zip(self.source.bytes(), now.bytes());
+        let before = before.take_while(same).count();
+        // With its line break.
+        if let Some(end) = self.source[at..].find('\n')
+            && at + end < before
+        {
+            return Some(at);
+        }
+        let after = iter::zip(self.source.bytes().rev(), now.bytes().rev());
+        if self.source.len() - start > after.take_while(same).count() {
+            return None;
+        }
+        let start = now.len() - (self.source.len() - start);
+        if start > 0 && !now[..start].ends_with('\n') {
+            return None;
+        }
+        Some(now.len() - (self.source.len() - at))
     }
 
     /// Where the text at `offset` of the source is in `text`. For what was rewritten, where that
@@ -204,6 +270,18 @@ impl ViewText {
     pub fn to_source(&self, offset: usize) -> usize {
         translate(offset, &self.rewritten, |(source, view)| (view, source))
     }
+}
+
+/// Where the letter between the brackets of the `mark` of a task is.
+fn in_box(mark: Range<usize>) -> Option<usize> {
+    // Another blank may be a line break of two letters.
+    (mark.len() == "[ ]".len()).then(|| mark.start + "[".len())
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `sides` gives where a rewritten piece is in the text that `offset` is of, then in the other.

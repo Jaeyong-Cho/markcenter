@@ -5,10 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants as _},
+    ActiveTheme as _, WindowExt as _,
+    button::ButtonVariant,
     input::{
         Editor, EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputEvent,
         InputHighlighter, Rope,
@@ -18,25 +17,17 @@ use gpui_kit::*;
 use markcenter::document::{Document, Unsaved};
 use markcenter::highlight;
 use markcenter::language::tr;
+use markcenter::layout::Mode;
 use markcenter::vault::SaveError;
-use markcenter::view_text::ViewText;
 
 use crate::Markcenter;
 use crate::editor_link::suggest_links;
-use crate::navigate::Position;
 use crate::open::{Content, notify};
 use crate::problem::problem;
 use crate::typing;
 
 /// How long the user stops typing before a save.
 const PAUSE: Duration = Duration::from_secs(1);
-
-/// How the open Document is shown.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Mode {
-    Read,
-    Edit,
-}
 
 /// A Document that is open, or that was left and is not saved yet.
 pub struct OpenDocument {
@@ -227,6 +218,7 @@ impl Markcenter {
     /// was not saved.
     pub fn document_changed(&mut self, document: &Entity<OpenDocument>, cx: &mut Context<Self>) {
         cx.notify();
+        self.follow_changes(cx);
         let state = document.read(cx);
         if !self.left.contains(document) || state.progress != Progress::Rest {
             return;
@@ -301,66 +293,9 @@ impl Markcenter {
         });
     }
 
-    /// Switches between the rendered text and the source.
-    pub fn switch_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
-            return;
-        }
-        let Content::Document {
-            document, changes, ..
-        } = &self.content
-        else {
-            return;
-        };
-        if self.mode == Mode::Read {
-            self.mode = Mode::Edit;
-            let app = cx.weak_entity();
-            let editor = document.update(cx, |document, cx| document.editor(app, window, cx));
-            editor.update(cx, |editor, cx| editor.focus(window, cx));
-        } else {
-            window.blur(cx);
-            // A Document that is still being read is rendered anyway.
-            if document.read(cx).changes == *changes || self.navigation.is_reading() {
-                self.mode = Mode::Read;
-                self.settle(cx);
-            } else {
-                self.render_source(cx);
-            }
-        }
-        cx.notify();
-    }
-
-    /// Renders the source as it was edited, then shows that at the caret.
-    fn render_source(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.open_editor() else {
-            return;
-        };
-        let open = open.read(cx);
-        open.take_source(cx);
-        let caret = open.caret(cx).unwrap_or_default();
-        let (document, made_of) = (open.document.clone(), open.changes);
-        self.navigation.go_next(Position::Source(caret));
-        self.navigation.start_reading();
-        let rendered = cx.background_spawn(async move { ViewText::of(&document.text()) });
-        self.reading = cx.spawn(async move |this, cx| {
-            let rendered = rendered.await;
-            // Fails only once the window is gone.
-            let _ = this.update(cx, |this, cx| {
-                this.navigation.end_reading(&rendered.text, cx);
-                if let Content::Document { view, changes, .. } = &mut this.content {
-                    **view = rendered;
-                    *changes = made_of;
-                }
-                this.mode = Mode::Read;
-                this.settle(cx);
-                cx.notify();
-            });
-        });
-    }
-
     /// The source of the open Document, when that is what to show.
     pub fn source(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
-        if self.mode == Mode::Read {
+        if self.layout.mode == Mode::Read {
             return None;
         }
         let document = self.open_editor()?.clone();
@@ -387,33 +322,10 @@ impl Markcenter {
         )
     }
 
-    pub fn mode_button(&self, cx: &Context<Self>) -> Option<Div> {
-        self.open_editor()?;
-        let key = if cfg!(target_os = "macos") {
-            "⌘E"
-        } else {
-            "Ctrl+E"
-        };
-        let (icon, tooltip) = match self.mode {
-            Mode::Read => (IconName::Pencil, tr("Edit", "편집")),
-            Mode::Edit => (IconName::BookOpen, tr("Read", "읽기")),
-        };
-        Some(
-            div().mr_2().occlude().child(
-                Button::new("mode")
-                    .ghost()
-                    .small()
-                    .icon(icon)
-                    .tooltip(format!("{tooltip} ({key})"))
-                    .on_click(cx.listener(|this, _, window, cx| this.switch_mode(window, cx))),
-            ),
-        )
-    }
-
     /// How far the saving of the open Document is.
     pub fn save_status(&self, cx: &Context<Self>) -> Option<Div> {
         let document = self.open_editor()?.read(cx);
-        if self.mode == Mode::Read && document.untouched() {
+        if self.layout.mode == Mode::Read && document.untouched() {
             return None;
         }
         let muted = cx.theme().muted_foreground;

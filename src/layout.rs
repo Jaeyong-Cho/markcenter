@@ -39,6 +39,19 @@ impl Default for Panel {
     }
 }
 
+/// How the open Document is shown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Rendered.
+    #[default]
+    Read,
+    /// Its source.
+    Edit,
+    /// Its source and, beside it, rendered.
+    Both,
+}
+
 /// What the user has open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Opened {
@@ -56,6 +69,7 @@ pub struct Layout {
     pub window: WindowSize,
     pub left: Panel,
     pub right: Panel,
+    pub mode: Mode,
     pub opened: Option<Opened>,
 }
 
