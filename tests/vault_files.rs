@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
+use std::time::Duration;
 
 use markcenter::vault::{BadName, CreateError, Trash, Vault, document_path};
 use tempfile::TempDir;
@@ -397,6 +398,9 @@ fn a_folder_does_not_move_into_itself() {
         inside.push("GUIDE/deep/x");
     }
     for to in inside {
+        // Told before, since each system has its own answer for it.
+        let checked = vault.check_rename("guide", to);
+        assert!(matches!(checked, Err(CreateError::Inside)), "{checked:?}");
         let renamed = vault.rename("guide", to);
         assert!(matches!(renamed, Err(CreateError::Inside)), "{renamed:?}");
     }
@@ -407,7 +411,13 @@ fn a_folder_does_not_move_into_itself() {
 
 #[test]
 fn a_rename_that_fails_leaves_no_folders() {
-    let folders = Folders::new(&["a.md", "b?.md"]);
+    // A name that this system allows, and another does not.
+    let odd = if cfg!(windows) {
+        "가".repeat(85) + ".md"
+    } else {
+        "b?.md".into()
+    };
+    let folders = Folders::new(&["a.md", &odd]);
     let vault = folders.vault();
 
     match vault.rename("gone.md", "x/y/gone.md") {
@@ -419,9 +429,52 @@ fn a_rename_that_fails_leaves_no_folders() {
         bad,
         Err(CreateError::Name(BadName::Character('?')))
     ));
-    assert_eq!(names(folders.folder.path()), ["a.md", "b?.md"]);
+    assert_eq!(names(folders.folder.path()), ["a.md", &odd]);
     // What had such a name before may keep it.
-    vault.rename("b?.md", "x/b?.md").unwrap();
+    vault.rename(&odd, &format!("x/{odd}")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rename_without_permission_says_so() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let folders = Folders::new(&["guide/a.md", "x/b.md"]);
+    let vault = folders.vault();
+    let guide = folders.folder.path().join("guide");
+    fs::set_permissions(&guide, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let denied = [
+        vault.rename("guide/a.md", "guide/b.md"),
+        vault.rename("guide/a.md", "a.md"),
+        vault.rename("x", "guide/x"),
+    ];
+
+    fs::set_permissions(&guide, fs::Permissions::from_mode(0o755)).unwrap();
+    for renamed in denied {
+        match renamed {
+            Err(CreateError::Failed(error)) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Windows refuses it as long as a program has something in the folder open.
+#[test]
+fn a_folder_that_is_in_use_for_a_moment_is_renamed() {
+    let folders = Folders::new(&["guide/a.md"]);
+    let open = fs::File::open(folders.folder.path().join("guide/a.md")).unwrap();
+    let reader = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        drop(open);
+    });
+
+    folders.vault().rename("guide", "manual").unwrap();
+
+    reader.join().unwrap();
+    assert_eq!(folders.read("manual/a.md"), "guide/a.md");
 }
 
 #[test]

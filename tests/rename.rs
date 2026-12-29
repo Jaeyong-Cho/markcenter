@@ -245,14 +245,13 @@ fn a_document_that_cannot_be_read_is_named_before() {
     assert!(links(&plan).is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_document_that_cannot_be_written_is_named_and_stays_whole() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let folders = Folders::new(&[("a.md", "[[note]]"), ("note.md", "")]);
     let file = folders.folder.path().join("a.md");
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&file, permissions).unwrap();
 
     let not_repaired = folders
         .carry_out(&mut folders.plan("note.md", "memo.md"))

@@ -93,7 +93,8 @@ jobs:
             libxkbcommon-x11-dev libxcb1-dev taskwarrior
       # One compile: this also builds the app uploaded below. A separate
       # `cargo build` would compile GPUI again without the dev-dependency features.
-      - run: cargo test --release --locked
+      # Every failure, since a run takes long.
+      - run: cargo test --release --locked --no-fail-fast
       - if: runner.os == 'Windows'
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" assets\markcenter.iss'
       - if: runner.os == 'Windows'
