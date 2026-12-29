@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Read, Write};
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -571,15 +572,16 @@ impl Remote {
         ))
     }
 
-    /// Replaces the file at `path` by `text`, but only while it holds `base`. All in one request,
-    /// which the shell runs only once it has all of it, so that a part of one does nothing. When the
-    /// connection is lost, the `Problem` leaves open whether that was before or after.
+    /// Replaces the file at `path` by `text`, but only while it holds `base`. The texts go first, to
+    /// the memory of the shell. The file changes in one request, which the shell runs only once it has
+    /// all of it, so that a part of one does nothing. When the connection is lost, the `Problem`
+    /// leaves open whether that was before or after.
     pub fn replace(&self, path: &str, base: &str, text: &str) -> Result<(), SaveError> {
-        self.write(path, text, |name| {
+        self.write(path, text, &[text, base], |name, prints| {
             format!(
-                "begin {file} {name} && {} >\"$new\" && {} >\"$old\" && commit {} {}",
-                print(text),
-                print(base),
+                "begin {file} {name} && {} >\"$new\" && {} >\"$old\" && set -- && commit {} {}",
+                prints[0],
+                prints[1],
                 text.len(),
                 base.len(),
                 file = operand_file(path),
@@ -589,32 +591,38 @@ impl Remote {
 
     /// Like `replace`, for a file that is not there, whose folders are created too.
     pub fn restore(&self, path: &str, text: &str) -> Result<(), SaveError> {
-        self.write(path, text, |name| {
+        self.write(path, text, &[text], |name, prints| {
             format!(
-                "begin_new {} {name} && {} >\"$new\" && commit_new {}",
+                "begin_new {} {name} && {} >\"$new\" && set -- && commit_new {}",
                 operand_file(path),
-                print(text),
+                prints[0],
                 text.len(),
             )
         })
     }
 
-    /// Has the other Machine do what `request` gives for a new name. Then the copy is what the file
-    /// at `path` holds, which is the `text` when that worked.
+    /// Has the other Machine do what `request` gives for a new name and the commands that print the
+    /// `sent` texts. Then the copy is what the file at `path` holds, which is the `text` when that
+    /// worked.
     fn write(
         &self,
         path: &str,
         text: &str,
-        request: impl Fn(&str) -> String,
+        sent: &[&str],
+        request: impl Fn(&str, &[String]) -> String,
     ) -> Result<(), SaveError> {
         let status = self.connected(false, |session, _| {
+            let prints = session.send(sent)?;
             let name = temporary_name();
             self.kept(|kept| kept.cut_off.insert(name.clone(), path.into()));
             // Without it, what is left stays there if the connection and this app both end now.
             let _ = self.save();
-            session.ask(&format!("enter && {{ {}; end $?\n}}", request(&name)));
+            session.ask(&format!(
+                "enter && {{ {}; end $?\n}}",
+                request(&name, &prints)
+            ));
             let mut stamp = Vec::new();
-            let status = session.answer_to_long(&mut stamp)?;
+            let status = session.answer(&mut stamp)?;
             self.kept(|kept| kept.cut_off.remove(&name));
             match status {
                 0 => {
@@ -1469,18 +1477,15 @@ fn temporary_name() -> String {
     format!(".markcenter-{:016x}", random())
 }
 
-/// A command that prints the `text` as it is.
-fn print(text: &str) -> String {
-    /// Where `printf` is a program of its own, no system takes much more at once.
-    const AT_ONCE: usize = 64 * 1024;
-    let mut command = String::from("{ :");
+/// The `text` in parts. Where `printf` is a program of its own, no system takes much more at once.
+fn parts(text: &str) -> impl Iterator<Item = &str> {
+    const LONGEST: usize = 64 * 1024;
     let mut left = text;
-    while !left.is_empty() {
-        let (part, rest) = left.split_at(left.floor_char_boundary(AT_ONCE));
-        command += &format!(" && printf %s {}", quote(part));
+    iter::from_fn(move || {
+        let (part, rest) = left.split_at(left.floor_char_boundary(LONGEST));
         left = rest;
-    }
-    command + "; }"
+        (!part.is_empty()).then_some(part)
+    })
 }
 
 /// Why the file at `path` was not copied.
@@ -1647,8 +1652,6 @@ struct Session {
     end: String,
     /// How many requests have no answer yet.
     asked: usize,
-    /// How many bytes the last one had.
-    length: usize,
     /// Whether it ever answered.
     works: bool,
     /// The file with the ignore rules for all repositories of the user.
@@ -1728,7 +1731,6 @@ impl Session {
             received: Vec::new(),
             end: format!("\nmarkcenter-{:016x}{:016x} ", random(), random()),
             asked: 0,
-            length: 0,
             works: false,
             global: String::new(),
             rule_files: Vec::new(),
@@ -1775,7 +1777,6 @@ impl Session {
         let request =
             format!("{{ {request}\n}} </dev/null 2>/dev/null; printf '\\n%s %s\\n' {end} $?\n");
         self.asked += 1;
-        self.length = request.len();
         // The end of the output tells when it fails.
         let _ = self.input.send(request.into_bytes());
     }
@@ -1797,15 +1798,25 @@ impl Session {
         answer
     }
 
-    /// Like `answer`, for a request that takes long to send.
-    fn answer_to_long(&mut self, into: &mut dyn Write) -> io::Result<u8> {
-        /// Bytes in a second. A connection that is lost is noticed by `ssh`, long before.
-        const SLOWEST: u64 = 16 * 1024;
-        let usual = self.timeout;
-        self.timeout += Duration::from_secs(self.length as u64 / SLOWEST);
-        let answer = self.answer(into);
-        self.timeout = usual;
-        answer
+    /// Gives the shell the `texts` as its parameters, and returns for each a command that prints it.
+    /// Each part has an answer of its own, so that a shell that hangs is told from a slow connection.
+    fn send(&mut self, texts: &[&str]) -> io::Result<Vec<String>> {
+        self.ask("set --");
+        let mut sent = 0;
+        let mut prints = Vec::new();
+        for text in texts {
+            let mut print = String::from("{ :");
+            for part in parts(text) {
+                self.ask(&format!("set -- \"$@\" {}", quote(part)));
+                sent += 1;
+                print += &format!(" && printf %s \"${{{sent}}}\"");
+            }
+            prints.push(print + "; }");
+        }
+        for _ in 0..=sent {
+            self.answer(&mut io::sink())?;
+        }
+        Ok(prints)
     }
 
     /// Writes what the oldest open request printed `into` something. Returns its status.

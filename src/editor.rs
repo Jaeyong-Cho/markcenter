@@ -31,6 +31,8 @@ use crate::typing;
 
 /// How long after a change the Draft is kept on this computer. A crash loses no more than that.
 const PAUSE: Duration = Duration::from_secs(1);
+/// How long a save takes before the status says what it waits for.
+const LONG: Duration = Duration::from_secs(5);
 /// How long the app waits for another Machine to save before it quits. Else the save waits for the
 /// next start.
 const LAST_SAVE: Duration = Duration::from_secs(2);
@@ -73,6 +75,9 @@ pub struct OpenDocument {
     keeping: Option<Task<()>>,
     /// Replacing it only drops the result: a save that began ends, and the next one waits for it.
     saving: Option<Task<()>>,
+    /// Has the status say so once that save takes long, and whether it does.
+    lasting: Task<()>,
+    lasts: bool,
     /// Tells when that save ended, also while the window is busy.
     save_ended: Option<Receiver<()>>,
 }
@@ -99,6 +104,8 @@ impl OpenDocument {
             looking: Task::ready(()),
             keeping: None,
             saving: None,
+            lasting: Task::ready(()),
+            lasts: false,
             save_ended: None,
         }
     }
@@ -479,6 +486,15 @@ impl OpenDocument {
             let _ = end.send(());
             saved
         });
+        self.lasts = false;
+        self.lasting = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LONG).await;
+            // Fails only once the Document is closed.
+            let _ = this.update(cx, |this, cx| {
+                this.lasts = true;
+                cx.notify();
+            });
+        });
         self.saving = Some(cx.spawn(async move |this, cx| {
             let saved = saved.await;
             // Fails only once the Document is closed.
@@ -775,6 +791,15 @@ impl Markcenter {
         } else {
             (tr("Saved", "저장됨"), theme.muted_foreground)
         };
+        let host = document.document.vault().host();
+        let host = host.filter(|_| document.saving.is_some() && document.lasts);
+        let text = host.map_or(SharedString::from(text), |host| {
+            let text = tr(
+                format!("Saving… {host} has yet to answer"),
+                format!("저장 중… {host}의 응답을 기다립니다"),
+            );
+            text.into()
+        });
         Some(div().mr_2().text_xs().text_color(color).child(text))
     }
 
