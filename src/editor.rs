@@ -57,6 +57,8 @@ pub struct OpenDocument {
     known_deleted: bool,
     /// Whether the app itself changes the text of the editor.
     replacing: bool,
+    /// Finds out whether another program changed the file. Replacing it stops it.
+    looking: Task<()>,
     /// Saves after a pause. Replacing it starts the pause anew.
     pause: Task<()>,
     /// Replacing it only drops the result: a save that began ends, and the next one waits for it.
@@ -88,6 +90,7 @@ impl OpenDocument {
             file_new: false,
             known_deleted: false,
             replacing: false,
+            looking: Task::ready(()),
             pause: Task::ready(()),
             saving: Task::ready(()),
         }
@@ -201,9 +204,19 @@ impl OpenDocument {
     /// Something happened to the file.
     pub fn file_changed(&mut self, cx: &mut Context<Self>) {
         self.file_new = true;
-        if self.progress == Progress::Changed || self.problem.is_some() {
-            // Finds a Conflict, and also when there is none any more.
+        if self.problem.is_some() {
+            // The Conflict may be another one now, or over.
             self.save(cx);
+        } else if self.progress == Progress::Changed {
+            // Mostly it was the app itself, and the user is still typing.
+            let document = self.document.clone();
+            let changed = cx.background_spawn(async move { document.is_changed_outside() });
+            self.looking = cx.spawn(async move |this, cx| {
+                if changed.await {
+                    // Runs into the Conflict. Fails only once the Document is closed.
+                    let _ = this.update(cx, |this, cx| this.save(cx));
+                }
+            });
         } else {
             cx.notify();
         }
@@ -280,6 +293,7 @@ impl OpenDocument {
     fn settle_as_saved(&mut self) {
         self.progress = Progress::Rest;
         self.problem = None;
+        self.looking = Task::ready(());
         self.pause = Task::ready(());
         self.saving = Task::ready(());
     }

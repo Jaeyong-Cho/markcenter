@@ -133,6 +133,13 @@ impl Document {
         *lock(&self.base) != *lock(&self.text)
     }
 
+    /// Whether the file holds something else than the text as last read or saved. Waits for a save
+    /// that is under way.
+    pub fn is_changed_outside(&self) -> bool {
+        let base = lock(&self.base);
+        !matches!(self.vault.read(&self.path), Ok(Some(text)) if text == *base)
+    }
+
     /// Saves the Draft, if there is one. When that fails, keeps it on this computer.
     pub fn save(&self) -> Result<(), Unsaved> {
         self.save_over(&mut lock(&self.base))

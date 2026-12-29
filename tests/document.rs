@@ -239,6 +239,23 @@ fn a_conflict_tells_what_the_file_holds() {
 }
 
 #[test]
+fn a_save_by_the_app_is_no_change_outside() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    document.save().unwrap();
+    // Not saved yet.
+    document.set_source("mine, later");
+    assert!(!document.is_changed_outside());
+
+    folders.write("theirs");
+    assert!(document.is_changed_outside());
+
+    fs::remove_file(folders.file()).unwrap();
+    assert!(document.is_changed_outside());
+}
+
+#[test]
 fn the_same_change_on_both_sides_is_no_conflict() {
     let folders = Folders::new("a");
     let document = folders.open();
