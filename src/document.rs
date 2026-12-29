@@ -4,6 +4,7 @@ use std::io;
 use std::iter;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::compare::Edits;
 use crate::draft::{Draft, Drafts};
 use crate::vault::{SaveError, Vault};
 
@@ -126,6 +127,12 @@ impl Document {
         let text = lock(&self.text);
         let breaks = text.match_indices("\r\n").enumerate();
         offset + breaks.take_while(|(ix, (at, _))| at - ix < offset).count()
+    }
+
+    /// Where the `offset` of the file, as last read or saved, is in `text`. Waits for a save that is
+    /// under way.
+    pub fn from_file(&self, offset: usize) -> usize {
+        Edits::between(&lock(&self.base), &self.text()).moved(offset)
     }
 
     /// Whether there are changes that are not saved. Waits for a save that is under way.

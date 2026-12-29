@@ -1,5 +1,6 @@
 pub mod alignment;
 pub mod assist;
+pub mod backlink;
 pub mod compare;
 pub mod document;
 pub mod draft;

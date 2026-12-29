@@ -10,6 +10,7 @@ mod finder;
 mod media;
 mod navigate;
 mod open;
+mod outline;
 mod outside;
 mod panel;
 mod problem;
@@ -44,6 +45,7 @@ use find_bar::FindBar;
 use finder::FindBy;
 use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
+use outline::Outline;
 use outside::Outside;
 use panel::ResizeDrag;
 use update_button::Update;
@@ -78,6 +80,7 @@ struct Markcenter {
     new_document: Option<String>,
     find_bar: Option<FindBar>,
     outside: Outside,
+    outline: Outline,
     /// Replacing it stops it.
     reading: Task<()>,
     update: Update,
@@ -147,6 +150,7 @@ impl Markcenter {
             new_document: None,
             find_bar: None,
             outside: Outside::default(),
+            outline: Outline::default(),
             reading: Task::ready(()),
             update: Update::None,
             update_check: update_button::check(cx),
@@ -411,7 +415,7 @@ impl Render for Markcenter {
                     .children(self.find_bar(cx))
                     .child(self.compared(cx).unwrap_or(shown)),
             )
-            .children(panel::right(self.layout.right, cx))
+            .children(panel::right(self.layout.right, self.outline(cx), cx))
     }
 }
 

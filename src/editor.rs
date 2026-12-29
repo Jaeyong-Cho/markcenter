@@ -390,6 +390,7 @@ impl Markcenter {
             left.update(cx, |left, cx| left.save(cx));
             self.left.push(left);
         }
+        self.find_backlinks(cx);
         cx.notify();
     }
 
