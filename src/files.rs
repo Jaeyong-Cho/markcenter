@@ -1,0 +1,501 @@
+//! Creating and deleting Documents and folders.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::mem;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    menu::{PopupMenu, PopupMenuItem},
+    tree::TreeEntry,
+    v_flex,
+};
+use gpui_kit::*;
+use markcenter::document;
+use markcenter::language::tr;
+use markcenter::vault::{BadName, CreateError, Vault, document_path, is_within};
+
+use crate::editor::{Mode, OpenDocument};
+use crate::open::{Content, notify};
+use crate::{Markcenter, drafts};
+
+/// What to create.
+#[derive(Clone, Copy, PartialEq)]
+enum New {
+    Document,
+    Folder,
+}
+
+impl New {
+    const ALL: [Self; 2] = [Self::Document, Self::Folder];
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Document => IconName::FilePlus,
+            Self::Folder => IconName::FolderPlus,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Document => tr("New document…", "새 문서…"),
+            Self::Folder => tr("New folder…", "새 폴더…"),
+        }
+    }
+}
+
+/// The buttons that create something at the top of the Vault.
+pub fn buttons(cx: &Context<Markcenter>) -> Div {
+    h_flex().children(New::ALL.map(|new| {
+        Button::new(new.label())
+            .ghost()
+            .small()
+            .icon(new.icon())
+            .tooltip(new.label())
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.ask_name(new, String::new(), window, cx);
+            }))
+    }))
+}
+
+/// Fills the `menu` of an item of the tree.
+pub fn menu(
+    menu: PopupMenu,
+    app: &Entity<Markcenter>,
+    item: &TreeEntry,
+    window: &Window,
+) -> PopupMenu {
+    let (path, folder) = (item.item().id.to_string(), item.is_folder());
+    let parent = if folder {
+        path.clone()
+    } else {
+        path.rsplit_once('/')
+            .map_or("", |(parent, _)| parent)
+            .to_owned()
+    };
+    let menu =
+        New::ALL.into_iter().fold(menu, |menu, new| {
+            let parent = parent.clone();
+            menu.item(PopupMenuItem::new(new.label()).icon(new.icon()).on_click(
+                window.listener_for(app, move |app, _, window, cx| {
+                    app.ask_name(new, parent.clone(), window, cx);
+                }),
+            ))
+        });
+    menu.separator().item(
+        PopupMenuItem::new(tr("Move to the trash", "휴지통으로 이동"))
+            .icon(IconName::Trash)
+            .danger()
+            .on_click(window.listener_for(app, move |app, _, window, cx| {
+                app.ask_to_delete(path.clone(), folder, window, cx);
+            })),
+    )
+}
+
+/// Asks for the name of what to create.
+struct NameForm {
+    app: WeakEntity<Markcenter>,
+    new: New,
+    /// The path of the folder that gets it. Empty for the Vault itself.
+    parent: String,
+    input: Entity<InputState>,
+    problem: Option<String>,
+    creating: bool,
+}
+
+impl NameForm {
+    /// Closes the dialog once it is created.
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::replace(&mut self.creating, true) {
+            return;
+        }
+        let name = self.input.read(cx).value();
+        let name = match self.new {
+            New::Document => document_path(name.trim()),
+            New::Folder => name.trim().to_owned(),
+        };
+        let path = if self.parent.is_empty() {
+            name
+        } else {
+            format!("{}/{name}", self.parent)
+        };
+        let new = self.new;
+        let created = self.app.update(cx, |app, cx| app.create(new, path, cx));
+        cx.spawn_in(window, async move |form, cx| {
+            let Ok(created) = created else {
+                return;
+            };
+            let created = created.await;
+            // Fails only once the dialog is gone.
+            let _ = form.update_in(cx, |form, window, cx| {
+                form.creating = false;
+                match created {
+                    Ok(()) => window.close_dialog(cx),
+                    Err(error) => form.problem = Some(why_not_created(&error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for NameForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .text_sm()
+            .child(Input::new(&self.input).aria_label(tr("Name", "이름")))
+            .children(
+                self.problem
+                    .clone()
+                    .map(|problem| div().text_color(cx.theme().danger).child(problem)),
+            )
+    }
+}
+
+impl Markcenter {
+    fn ask_name(&mut self, new: New, parent: String, window: &mut Window, cx: &mut Context<Self>) {
+        let place = if parent.is_empty() {
+            tr("At the top of the vault", "Vault 맨 위").to_owned()
+        } else {
+            tr(format!("In “{parent}”"), format!("“{parent}” 안"))
+        };
+        let form = NameForm {
+            app: cx.weak_entity(),
+            new,
+            parent,
+            input: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Name", "이름"))),
+            problem: None,
+            creating: false,
+        };
+        let form = cx.new(|_| form);
+        let unfocused = Cell::new(true);
+        window.close_all_dialogs(cx);
+        window.open_alert_dialog(cx, move |dialog, window, cx| {
+            if unfocused.replace(false) {
+                let input = form.read(cx).input.clone();
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            let form = form.clone();
+            dialog
+                .confirm()
+                .title(match new {
+                    New::Document => tr("New document", "새 문서"),
+                    New::Folder => tr("New folder", "새 폴더"),
+                })
+                .description(place.clone())
+                .child(form.clone())
+                .ok_text(tr("Create", "만들기"))
+                .cancel_text(tr("Cancel", "취소"))
+                .on_ok(move |_, window, cx| {
+                    form.update(cx, |form, cx| form.create(window, cx));
+                    false
+                })
+        });
+    }
+
+    /// Offers to create the Document at `path`, where a Link leads.
+    pub fn offer_document(&self, path: String, window: &Window, cx: &mut Context<Self>) {
+        let app = cx.entity();
+        // Once the click is handled, or the text takes the focus from the dialog.
+        window.defer(cx, move |window, cx| {
+            window.close_all_dialogs(cx);
+            window.open_alert_dialog(cx, move |dialog, _, _| {
+                let (app, new) = (app.clone(), path.clone());
+                dialog
+                    .confirm()
+                    .title(tr("Create this document?", "이 문서를 만들까요?"))
+                    .description(tr(
+                        format!("This link leads to no document yet. “{path}” would be created."),
+                        format!("이 링크가 가리키는 문서가 아직 없습니다. “{path}”를 만듭니다."),
+                    ))
+                    .ok_text(tr("Create", "만들기"))
+                    .cancel_text(tr("Cancel", "취소"))
+                    .on_ok(move |_, window, cx| {
+                        app.update(cx, |app, cx| app.create_linked(new.clone(), window, cx));
+                        true
+                    })
+            });
+        });
+    }
+
+    fn create_linked(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
+        let created = self.create(New::Document, path, cx);
+        cx.spawn_in(window, async move |app, cx| {
+            if let Err(error) = created.await {
+                // Fails only once the window is gone.
+                let _ = app.update_in(cx, |app, window, cx| {
+                    let title = tr("The document was not created.", "문서를 만들지 못했습니다.");
+                    notify(title, why_not_created(&error), window, cx);
+                    // What has the name may be missing in the tree.
+                    app.refresh(None, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Creates what belongs at `path` in the open Vault, and shows it.
+    fn create(
+        &mut self,
+        new: New,
+        path: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), CreateError>> {
+        let Some(folder) = self.opened_vault().map(ToOwned::to_owned) else {
+            return Task::ready(Ok(()));
+        };
+        let vault = Vault::local(&folder);
+        let created = cx.background_spawn(async move {
+            match new {
+                New::Document => vault.create_document(&path),
+                New::Folder => vault.create_folder(&path),
+            }
+        });
+        cx.spawn(async move |app, cx| {
+            let path = created.await?;
+            // Fails only once the window is gone.
+            let _ = app.update(cx, |app, cx| {
+                // The user may have taken it off the list meanwhile.
+                if app.opened_vault() != Some(&folder) {
+                    return;
+                }
+                if new == New::Document {
+                    app.new_document = Some(path.clone());
+                    app.open_document(path.clone(), cx);
+                }
+                app.refresh(Some(path), cx);
+            });
+            Ok(())
+        })
+    }
+
+    /// Has the user write in the open Document, if it was just created.
+    pub fn edit_new_document(&mut self, cx: &mut Context<Self>) {
+        let Some(new) = self.new_document.take() else {
+            return;
+        };
+        if self.opened_document() != Some(&new) {
+            return;
+        }
+        let (app, window) = (cx.entity(), self.window);
+        cx.defer(move |cx| {
+            // Fails only once the window is gone.
+            let _ = window.update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.mode = Mode::Read;
+                    app.switch_mode(window, cx);
+                });
+            });
+        });
+    }
+
+    /// Moves the Document or folder at `path` to the trash. Asks before when that loses a Draft, or
+    /// takes along what the tree does not show.
+    fn ask_to_delete(
+        &mut self,
+        path: String,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault) = self.opened_vault().map(Vault::local) else {
+            return;
+        };
+        // So that the trash gets what the user wrote, as far as it can be saved.
+        let mut unsaved = BTreeSet::new();
+        for document in self.edited_within(&path, cx) {
+            document.update(cx, |document, cx| document.save_now(cx));
+            let document = document.read(cx);
+            if document.is_unsaved() {
+                unsaved.insert(document.document.path().to_owned());
+            }
+        }
+        cx.notify();
+        match drafts().within(&vault.id(), &path) {
+            Ok(kept) => unsaved.extend(kept),
+            Err(error) => {
+                notify(not_deleted(), &error, window, cx);
+                return;
+            }
+        }
+        if unsaved.is_empty() && !folder {
+            self.delete(path, window, cx);
+            return;
+        }
+        let mut description = if folder {
+            tr(
+                format!("“{path}” is moved with all that is in it, also files not shown here."),
+                format!("“{path}”를 여기에 보이지 않는 파일까지 모두 함께 옮깁니다."),
+            )
+        } else {
+            tr(
+                format!("“{path}” is moved."),
+                format!("“{path}”를 옮깁니다."),
+            )
+        };
+        if !unsaved.is_empty() {
+            let documents = Vec::from_iter(unsaved).join(", ");
+            description += &tr(
+                format!(" Changes that were not saved are lost: {documents}"),
+                format!(" 저장하지 못한 변경은 사라집니다: {documents}"),
+            );
+        }
+        let app = cx.entity();
+        window.close_all_dialogs(cx);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (app, path) = (app.clone(), path.clone());
+            dialog
+                .confirm()
+                .title(tr("Move to the trash?", "휴지통으로 옮길까요?"))
+                .description(description.clone())
+                .ok_text(tr("Move", "옮기기"))
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text(tr("Cancel", "취소"))
+                .on_ok(move |_, window, cx| {
+                    app.update(cx, |app, cx| app.delete(path.clone(), window, cx));
+                    true
+                })
+        });
+    }
+
+    fn delete(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.opened_vault().map(ToOwned::to_owned) else {
+            return;
+        };
+        let taken = self.take_within(&path, cx);
+        let vault = Vault::local(&folder);
+        let deleted =
+            cx.background_spawn(async move { document::delete(&vault, &path, &drafts()) });
+        cx.spawn_in(window, async move |app, cx| {
+            let deleted = deleted.await;
+            // Fails only once the window is gone.
+            let _ = app.update_in(cx, |app, window, cx| {
+                if let Err(error) = deleted {
+                    app.put_back(taken, cx);
+                    notify(not_deleted(), &error, window, cx);
+                }
+                if app.opened_vault() == Some(&folder) {
+                    app.refresh(None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Those of the open Vault that were edited, at `path` or in that folder.
+    fn edited_within(&self, path: &str, cx: &App) -> Vec<Entity<OpenDocument>> {
+        let vault = self.opened_vault().map(Vault::local);
+        let edited = self.left.iter().chain(self.open_editor()).filter(|open| {
+            let open = open.read(cx);
+            !open.untouched()
+                && Some(open.document.vault()) == vault.as_ref()
+                && is_within(open.document.path(), path)
+        });
+        edited.cloned().collect()
+    }
+
+    /// Closes what is at `path` or in that folder without saving it, so that nothing writes there
+    /// while it is deleted.
+    fn take_within(&mut self, path: &str, cx: &mut Context<Self>) -> Taken {
+        let edited = self.edited_within(path, cx);
+        self.left.retain(|left| !edited.contains(left));
+        let shown = matches!(&self.content, Content::Document { path: shown, .. } if is_within(shown, path));
+        let content = shown.then(|| mem::replace(&mut self.content, Content::Nothing));
+        let mut opened = None;
+        if self
+            .opened_document()
+            .is_some_and(|open| is_within(open, path))
+        {
+            opened = self
+                .layout
+                .opened
+                .as_mut()
+                .and_then(|opened| opened.document.take());
+            self.reading = Task::ready(());
+            self.navigation.fail_reading();
+            // Else the tree opens it again.
+            self.tree
+                .update(cx, |tree, cx| tree.set_selected_index(None, cx));
+            self.set_content(Content::Nothing, cx);
+        }
+        cx.notify();
+        Taken {
+            edited,
+            content,
+            opened,
+        }
+    }
+
+    /// Opens again what `take_within` closed.
+    fn put_back(&mut self, taken: Taken, cx: &mut Context<Self>) {
+        let nothing_open = self.opened_document().is_none();
+        if let (Some(content), Some(document)) = (taken.content, taken.opened)
+            && let Some(opened) = self.layout.opened.as_mut().filter(|_| nothing_open)
+        {
+            opened.document = Some(document);
+            self.content = content;
+        }
+        let open = self.open_editor().cloned();
+        let left = taken.edited.into_iter();
+        self.left
+            .extend(left.filter(|edited| Some(edited) != open.as_ref()));
+        cx.notify();
+    }
+}
+
+/// What was closed for a deletion.
+struct Taken {
+    edited: Vec<Entity<OpenDocument>>,
+    content: Option<Content>,
+    /// The path of the open Document.
+    opened: Option<String>,
+}
+
+fn not_deleted() -> &'static str {
+    tr(
+        "Nothing was moved to the trash.",
+        "휴지통으로 옮기지 못했습니다.",
+    )
+}
+
+fn why_not_created(error: &CreateError) -> String {
+    let why = match error {
+        CreateError::Name(BadName::Empty) => tr("Type a name.", "이름을 입력하세요."),
+        CreateError::Name(BadName::Hidden) => tr(
+            "A name that starts with a dot is hidden, so the vault would not show it.",
+            "점으로 시작하는 이름은 숨김 항목이라 Vault에 보이지 않습니다.",
+        ),
+        CreateError::Name(BadName::Character(c)) if c.is_control() => tr(
+            "A name cannot hold a tab or another control character.",
+            "이름에 탭 같은 제어 문자를 쓸 수 없습니다.",
+        ),
+        CreateError::Name(BadName::Character(c)) => {
+            return tr(
+                format!("A name cannot hold “{c}”, which not every system allows."),
+                format!("모든 운영체제가 허용하지는 않는 “{c}”는 이름에 쓸 수 없습니다."),
+            );
+        }
+        CreateError::Name(BadName::End) => tr(
+            "A name cannot end in a dot or a space, which Windows does not allow.",
+            "Windows가 허용하지 않아 이름을 점이나 공백으로 끝낼 수 없습니다.",
+        ),
+        CreateError::Name(BadName::Reserved) => tr(
+            "Windows keeps this name for itself.",
+            "Windows가 따로 쓰는 이름이라 쓸 수 없습니다.",
+        ),
+        CreateError::Name(BadName::TooLong) => tr("The name is too long.", "이름이 너무 깁니다."),
+        CreateError::Exists => tr("This name is already taken.", "이미 있는 이름입니다."),
+        CreateError::Ignored => tr(
+            "Git ignores this name here, so the vault would not show it.",
+            "여기서는 git이 무시하는 이름이라 Vault에 보이지 않습니다.",
+        ),
+        CreateError::Failed(error) => return error.to_string(),
+    };
+    why.into()
+}

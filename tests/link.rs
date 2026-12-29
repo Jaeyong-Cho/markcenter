@@ -280,3 +280,26 @@ fn a_heading_has_a_link_that_leads_to_it_from_anywhere() {
         })
     );
 }
+
+#[test]
+fn a_document_for_a_name_that_leads_nowhere_is_where_the_name_leads() {
+    let paths = ["Guide/Deep/a.md", "b.md"];
+    for (from, name, path) in [
+        ("b.md", "new", "new.md"),
+        ("Guide/Deep/a.md", "new", "Guide/Deep/new.md"),
+        ("Guide/Deep/a.md", "/new", "new.md"),
+        ("Guide/Deep/a.md", "other/v1.2", "other/v1.2.md"),
+        ("b.md", "new.markdown", "new.markdown"),
+        // In the folder that is there, also where the disk tells upper from lower case.
+        ("b.md", "guide/new", "Guide/new.md"),
+        ("b.md", "guide/deep/new", "Guide/Deep/new.md"),
+    ] {
+        let link = self::name(name, None);
+        let before = documents(&paths);
+        assert_eq!(before.lead(from, &link), Lead::Missing(name.into()));
+        assert_eq!(before.path_for(from, name), path);
+
+        let after = documents(&[paths[0], paths[1], path]);
+        assert_eq!(after.lead(from, &link), to(path));
+    }
+}
