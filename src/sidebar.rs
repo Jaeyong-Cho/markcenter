@@ -35,7 +35,7 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
                 cx,
             )
             .children(
-                this.is_read_only()
+                this.is_elsewhere()
                     .then(|| div().pt_1().child(other_machine::try_again(cx))),
             ),
         ),
@@ -71,7 +71,7 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
                 .px_1()
                 .child(div().flex_1().min_w_0().child(switcher(this, cx)))
                 .children(
-                    (matches!(this.listing, Listing::Listed) && !this.is_read_only())
+                    (matches!(this.listing, Listing::Listed) && !this.is_elsewhere())
                         .then(|| files::buttons(cx)),
                 ),
         )

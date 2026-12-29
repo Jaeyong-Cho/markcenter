@@ -37,6 +37,15 @@ on_each_machine! {
     a_document_that_is_no_utf_8_or_exceeds_1_mib_has_no_text,
     a_vault_or_document_that_is_gone_is_an_error,
     documents_that_are_gone_can_be_added_in_their_places,
+    a_save_replaces_the_text_that_was_last_read,
+    a_save_leaves_a_document_that_was_changed_outside,
+    a_save_does_not_bring_back_a_document_that_was_deleted_outside,
+    a_read_only_document_is_not_saved,
+    #[cfg(unix)]
+    a_save_keeps_the_permissions_and_a_symlink,
+    #[cfg(unix)]
+    a_document_in_a_read_only_folder_is_not_saved,
+    a_deleted_document_is_restored_with_its_folder_unless_it_is_back,
 }
 
 /// The Vault in `folder`.
@@ -192,8 +201,7 @@ fn a_vault_or_document_that_is_gone_is_an_error(open: Open) {
     assert_eq!(gone.unwrap_err().kind(), ErrorKind::NotFound);
 }
 
-#[test]
-fn a_save_replaces_the_text_that_was_last_read() {
+fn a_save_replaces_the_text_that_was_last_read(open: Open) {
     let dir = folder_with(&["guide/a.md"]);
     let vault = open(dir.path());
 
@@ -204,8 +212,7 @@ fn a_save_replaces_the_text_that_was_last_read() {
     assert_eq!(files(&dir.path().join("guide")), ["a.md"]);
 }
 
-#[test]
-fn a_save_leaves_a_document_that_was_changed_outside() {
+fn a_save_leaves_a_document_that_was_changed_outside(open: Open) {
     let dir = folder_with(&["a.md"]);
     let vault = open(dir.path());
     write(dir.path(), "a.md", "theirs");
@@ -217,8 +224,7 @@ fn a_save_leaves_a_document_that_was_changed_outside() {
     assert_eq!(files(dir.path()), ["a.md"]);
 }
 
-#[test]
-fn a_save_does_not_bring_back_a_document_that_was_deleted_outside() {
+fn a_save_does_not_bring_back_a_document_that_was_deleted_outside(open: Open) {
     let dir = folder_with(&["a.md"]);
     let vault = open(dir.path());
     fs::remove_file(dir.path().join("a.md")).unwrap();
@@ -233,8 +239,32 @@ fn a_save_does_not_bring_back_a_document_that_was_deleted_outside() {
     assert!(matches!(saved, Err(SaveError::Failed(_))), "{saved:?}");
 }
 
-#[test]
-fn a_read_only_document_is_not_saved() {
+fn a_deleted_document_is_restored_with_its_folder_unless_it_is_back(open: Open) {
+    let dir = folder_with(&["b.md"]);
+    let vault = open(dir.path());
+
+    vault.restore("deep/er/a.md", "mine\n").unwrap();
+    assert_eq!(
+        vault.read("deep/er/a.md").unwrap().as_deref(),
+        Some("mine\n")
+    );
+    assert_eq!(files(&dir.path().join("deep/er")), ["a.md"]);
+
+    let restored = vault.restore("b.md", "mine");
+    assert!(matches!(restored, Err(SaveError::Changed)), "{restored:?}");
+    assert_eq!(fs::read_to_string(dir.path().join("b.md")).unwrap(), "b.md");
+    assert_eq!(vault.read("b.md").unwrap().as_deref(), Some("b.md"));
+
+    let vault = open(&dir.path().join("gone"));
+    let restored = vault.restore("a.md", "mine");
+    assert!(
+        matches!(restored, Err(SaveError::Failed(_))),
+        "{restored:?}"
+    );
+    assert!(!dir.path().join("gone").exists());
+}
+
+fn a_read_only_document_is_not_saved(open: Open) {
     let dir = folder_with(&["a.md"]);
     let file = dir.path().join("a.md");
     let writable = fs::metadata(&file).unwrap().permissions();
@@ -252,8 +282,7 @@ fn a_read_only_document_is_not_saved() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_save_keeps_the_permissions_and_a_symlink() {
+fn a_save_keeps_the_permissions_and_a_symlink(open: Open) {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     let elsewhere = folder_with(&["real.md"]);
@@ -272,8 +301,7 @@ fn a_save_keeps_the_permissions_and_a_symlink() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_document_in_a_read_only_folder_is_not_saved() {
+fn a_document_in_a_read_only_folder_is_not_saved(open: Open) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = folder_with(&["a.md"]);

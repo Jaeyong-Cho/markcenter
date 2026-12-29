@@ -158,14 +158,14 @@ impl Markcenter {
         });
     }
 
-    /// Says beside the open Document that it cannot be changed.
+    /// Says beside the open Document that it cannot be changed now.
     pub fn read_only_note(&self, cx: &Context<Self>) -> Option<Div> {
-        self.open_editor().filter(|_| self.is_read_only())?;
+        self.open_editor().filter(|_| !self.can_edit(cx))?;
         let note = div()
             .mr_2()
             .text_xs()
             .text_color(cx.theme().muted_foreground);
-        Some(note.child(tr("Read only", "읽기 전용")))
+        Some(note.child(tr("Read only until connected", "연결될 때까지 읽기 전용")))
     }
 
     /// Says that what is shown of the open Vault may be old.
@@ -178,8 +178,11 @@ impl Markcenter {
                     "지금은 이 Vault를 그 컴퓨터에서 읽을 수 없습니다.",
                 ),
                 tr(
-                    "You see the copies on this computer. The app keeps trying to connect.",
-                    "이 컴퓨터의 사본을 보고 있습니다. 앱이 계속 다시 연결합니다.",
+                    "You see the copies on this computer. The app keeps trying to connect. Until \
+                     then, you can only edit documents with changes of yours, and a save waits \
+                     for the connection.",
+                    "이 컴퓨터의 사본을 보고 있습니다. 앱이 계속 다시 연결합니다. 그때까지 내 변경이 \
+                     있는 문서만 편집할 수 있고, 저장은 연결된 뒤에 됩니다.",
                 )
                 .into(),
                 error.to_string(),

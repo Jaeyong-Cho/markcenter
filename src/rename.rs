@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::draft::{Draft, Drafts, hash};
+use crate::draft::{Draft, Drafts, Pending, hash};
 use crate::relink::{Move, moved};
 use crate::search::comparable;
 use crate::vault::{
@@ -42,6 +42,7 @@ struct Redraft {
     /// As it was kept when it was planned.
     old: Draft,
     text: String,
+    pending: Pending,
 }
 
 /// A Document that a move left with its old Links.
@@ -127,9 +128,15 @@ impl Plan {
         let has_draft = draft.is_some();
         if let Some(old) = draft {
             let text = repaired(&old.text);
-            if file_changes || text.is_some() || is_within(&document, &self.from) {
+            let asked = old.pending.asked.as_deref().and_then(&mut repaired);
+            if file_changes || text.is_some() || asked.is_some() || is_within(&document, &self.from)
+            {
                 let text = text.unwrap_or_else(|| old.text.clone());
-                self.drafts.push(Redraft { old, text });
+                let pending = Pending {
+                    asked: asked.or_else(|| old.pending.asked.clone()),
+                    ..old.pending.clone()
+                };
+                self.drafts.push(Redraft { old, text, pending });
             }
         }
         unchecked |= match file {
@@ -208,6 +215,7 @@ impl Plan {
                 base: base.map_or(&draft.old.base, |file| &file.text).clone(),
                 text: draft.text.clone(),
                 vault: draft.old.vault.clone(),
+                pending: draft.pending.clone(),
             };
             let document = new.document.clone();
             match replace(drafts, &draft.old, new) {

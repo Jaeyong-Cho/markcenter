@@ -308,7 +308,7 @@ impl Markcenter {
             return;
         };
         // The editor may show the Document although the view never did.
-        if self.navigation.reading || self.mode() != Mode::Edit && !self.is_settled(cx) {
+        if self.navigation.reading || self.mode(cx) != Mode::Edit && !self.is_settled(cx) {
             return;
         }
         let to = Destination::of_url(url);
@@ -401,7 +401,7 @@ impl Markcenter {
         self.navigation.update_rows(&list, view.row_count());
         let rendered = text.read(cx).rendered_text();
         // `place_caret` does it while the editor is in the place of the view.
-        if self.mode() != Mode::Edit
+        if self.mode(cx) != Mode::Edit
             // Else the view is of an earlier text.
             && document.read(cx).changes == *changes
             && let Some(position) = self.navigation.going.take()
@@ -443,7 +443,7 @@ impl Markcenter {
                     let headings = headings(&open.document.text());
                     fragment.find(&headings).map(|heading| heading.at)
                 };
-                if self.mode() == Mode::Edit && found.is_none() {
+                if self.mode(cx) == Mode::Edit && found.is_none() {
                     notify_no_heading(fragment, cx);
                 }
                 Some(found.unwrap_or(0))
@@ -454,7 +454,7 @@ impl Markcenter {
             document.update(cx, |document, cx| document.go_to(at, cx));
         }
         self.scrolling = Scrolling::default();
-        if self.mode() == Mode::Edit {
+        if self.mode(cx) == Mode::Edit {
             self.navigation.going = None;
             if let Position::Left(spot) = going {
                 self.scrolling.place(spot);

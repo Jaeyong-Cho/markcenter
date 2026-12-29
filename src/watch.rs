@@ -64,8 +64,8 @@ impl Drop for Watch {
 /// Gives every change in the `vault` to `report`, on a thread of its own. An error says that the
 /// Vault cannot be read. After one, the next report holds everything again.
 ///
-/// One on another Machine is first reported as it was last seen. After an error, its next report
-/// holds what changed meanwhile, or nothing.
+/// One on another Machine is first reported as it was last seen. Once it is reached, for the first
+/// time or again, a report holds what changed meanwhile, or nothing.
 pub fn watch(vault: Vault, report: impl FnMut(io::Result<Changes>) + Send + 'static) -> Watch {
     let (send, messages) = channel();
     let watch = Watch(send.clone());
@@ -96,7 +96,7 @@ fn run(
         let mut pause = POLL;
         match vault.state() {
             Ok(state) => {
-                let mended = failed.take().is_some();
+                let mended = failed.take().is_some() | vault.take_reconnected();
                 let changes = changes(last.as_ref(), &state);
                 let news = mended
                     || last.is_none()

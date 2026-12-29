@@ -2,7 +2,8 @@
 //! its files on this computer. Independent of GPUI.
 //!
 //! One connection stays open and runs a shell, which gets each request on its input. The other
-//! Machine needs only that shell, `find`, `cat` and `ls` or `stat`.
+//! Machine needs only that shell, `find`, `cat` and `ls` or `stat`, and to save `cmp`, `cp`, `ln`,
+//! `mkdir`, `mv`, `rm` and `wc`.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -13,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -25,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::draft::hash;
 use crate::language::tr;
 use crate::vault::{
-    Entry, MAX_BYTES, Stamp, State, check_name, is_document, temporary_beside, write_through,
+    Entry, MAX_BYTES, SaveError, Stamp, State, check_name, is_document, temporary_beside,
+    write_through,
 };
 
 /// Defines what the requests use, and prints the path of the user's own ignore rules.
@@ -36,6 +39,7 @@ const MISSING: u8 = 44;
 const NOT_A_FILE: u8 = 45;
 const DENIED: u8 = 46;
 const CANNOT_LIST: u8 = 47;
+const CHANGED: u8 = 49;
 
 /// How to reach a folder on another Machine, and where its copies go.
 #[derive(Clone, Debug)]
@@ -58,6 +62,10 @@ pub(crate) struct Remote {
     link: Mutex<Link>,
     /// Never locked for long. `None` until it is loaded.
     kept: Mutex<Option<Kept>>,
+    /// Whether the last request reached the other Machine.
+    connected: AtomicBool,
+    /// Whether that became so since `take_reconnected`.
+    reconnected: AtomicBool,
 }
 
 #[derive(Default)]
@@ -80,6 +88,9 @@ struct Kept {
     copies: BTreeMap<String, Stamp>,
     /// Why listed Documents were not copied: what `get` returned.
     refused: BTreeMap<String, u8>,
+    /// The saves that may have been cut off, by the names of what they write beside their files.
+    #[serde(default)]
+    cut_off: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -108,6 +119,8 @@ impl Remote {
             place,
             link: Mutex::default(),
             kept: Mutex::default(),
+            connected: AtomicBool::new(false),
+            reconnected: AtomicBool::new(false),
         }
     }
 
@@ -121,6 +134,15 @@ impl Remote {
 
     pub fn id(&self) -> String {
         id(&self.place.host, &self.place.path)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Whether the other Machine was reached again since this was last asked, or for the first time.
+    pub fn take_reconnected(&self) -> bool {
+        self.reconnected.swap(false, Ordering::Relaxed)
     }
 
     /// The folder with the copies of this Vault.
@@ -212,6 +234,7 @@ impl Remote {
                 // It takes space at most.
                 let _ = self.copy(&path).parent().map(fs::remove_dir_all);
             }
+            self.clean(session)?;
             copied.map(|()| listing.state())
         })
     }
@@ -234,7 +257,7 @@ impl Remote {
             }
         });
         for (path, _) in &short {
-            session.ask(&format!("enter && get {}", quote(&format!("./{path}"))));
+            session.ask(&format!("enter && get {}", operand_file(path)));
         }
         for (path, stamp) in short {
             let status = self.receive(session, path)?;
@@ -250,8 +273,139 @@ impl Remote {
         Ok(())
     }
 
+    /// Removes what the saves that were cut off left on the other Machine.
+    fn clean(&self, session: &mut Session) -> io::Result<()> {
+        let cut_off = self.kept(|kept| kept.cut_off.clone());
+        if cut_off.is_empty() {
+            return Ok(());
+        }
+        for (name, path) in &cut_off {
+            session.ask(&format!("enter && clean {} {name}", operand_file(path)));
+        }
+        for name in cut_off.keys() {
+            session.answer(&mut io::sink())?;
+            self.kept(|kept| kept.cut_off.remove(name));
+        }
+        self.save()
+    }
+
+    /// Replaces the file at `path` by `text`, but only while it holds `base`. All in one request,
+    /// which the shell runs only once it has all of it, so that a part of one does nothing. When the
+    /// connection is lost, the `Problem` leaves open whether that was before or after.
+    pub fn replace(&self, path: &str, base: &str, text: &str) -> Result<(), SaveError> {
+        self.write(path, text, |name| {
+            format!(
+                "begin {file} {name} && {} >\"$new\" && {} >\"$old\" && commit {} {}",
+                print(text),
+                print(base),
+                text.len(),
+                base.len(),
+                file = operand_file(path),
+            )
+        })
+    }
+
+    /// Like `replace`, for a file that is not there, whose folders are created too.
+    pub fn restore(&self, path: &str, text: &str) -> Result<(), SaveError> {
+        self.write(path, text, |name| {
+            format!(
+                "begin_new {} {name} && {} >\"$new\" && commit_new {}",
+                operand_file(path),
+                print(text),
+                text.len(),
+            )
+        })
+    }
+
+    /// Has the other Machine do what `request` gives for a new name. Then the copy is what the file
+    /// at `path` holds, which is the `text` when that worked.
+    fn write(
+        &self,
+        path: &str,
+        text: &str,
+        request: impl Fn(&str) -> String,
+    ) -> Result<(), SaveError> {
+        let status = self.connected(false, |session, _| {
+            let name = format!(".markcenter-{:016x}", random());
+            self.kept(|kept| kept.cut_off.insert(name.clone(), path.into()));
+            // Without it, what is left stays there if the connection and this app both end now.
+            let _ = self.save();
+            session.ask(&format!("enter && {{ {}; end $?\n}}", request(&name)));
+            let mut stamp = Vec::new();
+            let status = session.answer_to_long(&mut stamp)?;
+            self.kept(|kept| kept.cut_off.remove(&name));
+            match status {
+                0 => {
+                    let stamp = stamp_in(&stamp);
+                    self.put(path, |copy| copy.write_all(text.as_bytes()).map(|()| 0))?;
+                    self.kept(|kept| kept.copies.insert(path.into(), stamp.unwrap_or_default()));
+                    self.save()?;
+                }
+                CHANGED => self.look_at(session, path)?,
+                _ => {}
+            }
+            Ok(status)
+        });
+        match status? {
+            0 => Ok(()),
+            CHANGED => Err(SaveError::Changed),
+            status @ (MISSING | NOT_A_FILE | DENIED) => {
+                Err(folder_refusal(status, &self.place).into())
+            }
+            _ => Err(io::Error::other(tr(
+                format!(
+                    "{} did not write “{path}”. It may lack the permission or the space.",
+                    self.place.host
+                ),
+                format!(
+                    "{}에서 “{path}”를 쓰지 못했습니다. 권한이나 공간이 없을 수 있습니다.",
+                    self.place.host
+                ),
+            ))
+            .into()),
+        }
+    }
+
+    /// Finds out what became of the one file at `path`.
+    fn look_at(&self, session: &mut Session, path: &str) -> io::Result<()> {
+        let file = operand_file(path);
+        session.ask(&format!("enter && each \"$PWD\"/{file}"));
+        session.ask(&format!("enter && get {file}"));
+        let mut stamp = Vec::new();
+        session.answer(&mut stamp)?;
+        let stamp = stamp_in(&stamp);
+        let status = self.receive(session, path)?;
+        self.kept(|kept| {
+            let stamp = stamp.filter(|_| status != MISSING);
+            if let Some(listing) = &mut kept.listing {
+                match &stamp {
+                    Some(stamp) => listing.files.insert(path.into(), stamp.clone()),
+                    None => listing.files.remove(path),
+                };
+            }
+            if status == 0 {
+                kept.copies.insert(path.into(), stamp.unwrap_or_default());
+                kept.refused.remove(path);
+            } else {
+                kept.copies.remove(path);
+                kept.refused.insert(path.into(), status);
+            }
+        });
+        self.save()
+    }
+
     /// Puts the answer to a `get` in place of the copy of the file at `path`, at once.
     fn receive(&self, session: &mut Session, path: &str) -> io::Result<u8> {
+        self.put(path, |copy| session.answer(copy))
+    }
+
+    /// Puts what `write` writes in place of the copy of the file at `path`, at once, if that returns
+    /// the status 0.
+    fn put(
+        &self,
+        path: &str,
+        write: impl FnOnce(&mut fs::File) -> io::Result<u8>,
+    ) -> io::Result<u8> {
         let copy = self.copy(path);
         if let Some(folder) = copy.parent()
             // Not with those above it: they are gone once the Vault was taken off the list.
@@ -268,7 +422,7 @@ impl Remote {
         std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o400);
         let received = file
             .open(&new)
-            .and_then(|mut file| session.answer(&mut file))
+            .and_then(|mut file| write(&mut file))
             .and_then(|status| {
                 if status == 0 {
                     fs::rename(&new, &copy)?;
@@ -328,7 +482,7 @@ impl Remote {
                 return Ok(0);
             }
             let stamp = self.kept(|kept| kept.stamp(path).cloned());
-            session.ask(&format!("enter && get {}", quote(&format!("./{path}"))));
+            session.ask(&format!("enter && get {}", operand_file(path)));
             let status = self.receive(session, path)?;
             self.kept(|kept| {
                 if status == 0 {
@@ -361,11 +515,25 @@ impl Remote {
         work: impl Fn(&mut Session, &mut RuleFiles) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut link = lock(&self.link);
+        let done = self.work_on(&mut link, anew, work);
+        let reached = !done.as_ref().is_err_and(|it| Problem::of(it).is_some());
+        if !self.connected.swap(reached, Ordering::Relaxed) && reached {
+            self.reconnected.store(true, Ordering::Relaxed);
+        }
+        done
+    }
+
+    fn work_on<T>(
+        &self,
+        link: &mut Link,
+        anew: bool,
+        work: impl Fn(&mut Session, &mut RuleFiles) -> io::Result<T>,
+    ) -> io::Result<T> {
         let Link {
             session,
             rules,
             failed,
-        } = &mut *link;
+        } = link;
         if let Some((when, problem)) = failed
             && !anew
             && when.elapsed() < Duration::from_secs(10)
@@ -855,6 +1023,32 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
+/// The stamp in what `each` printed of one file.
+fn stamp_in(record: &[u8]) -> Option<Stamp> {
+    let record = String::from_utf8_lossy(record);
+    let (stamp, _) = record.strip_prefix("//a")?.split_once('/')?;
+    Some(stamp.to_owned().into())
+}
+
+/// The file at `path` in the Vault, for a function in `remote.sh`.
+fn operand_file(path: &str) -> String {
+    quote(&format!("./{path}"))
+}
+
+/// A command that prints the `text` as it is.
+fn print(text: &str) -> String {
+    /// Where `printf` is a program of its own, no system takes much more at once.
+    const AT_ONCE: usize = 64 * 1024;
+    let mut command = String::from("{ :");
+    let mut left = text;
+    while !left.is_empty() {
+        let (part, rest) = left.split_at(left.floor_char_boundary(AT_ONCE));
+        command += &format!(" && printf %s {}", quote(part));
+        left = rest;
+    }
+    command + "; }"
+}
+
 /// Why the file at `path` was not copied.
 fn refusal(status: u8, path: &str) -> io::Error {
     match status {
@@ -1000,6 +1194,10 @@ impl fmt::Display for Problem {
     }
 }
 
+fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
 /// A shell on the other Machine.
 struct Session {
     host: String,
@@ -1015,6 +1213,8 @@ struct Session {
     end: String,
     /// How many requests have no answer yet.
     asked: usize,
+    /// How many bytes the last one had.
+    length: usize,
     /// Whether it ever answered.
     works: bool,
     /// The file with the ignore rules for all repositories of the user.
@@ -1082,7 +1282,6 @@ impl Session {
                 });
             });
         }
-        let random = || RandomState::new().build_hasher().finish();
         let mut session = Self {
             host: place.host.clone(),
             ssh,
@@ -1093,6 +1292,7 @@ impl Session {
             received: Vec::new(),
             end: format!("\nmarkcenter-{:016x}{:016x} ", random(), random()),
             asked: 0,
+            length: 0,
             works: false,
             global: String::new(),
             rule_files: Vec::new(),
@@ -1139,8 +1339,20 @@ impl Session {
         let request =
             format!("{{ {request}\n}} </dev/null 2>/dev/null; printf '\\n%s %s\\n' {end} $?\n");
         self.asked += 1;
+        self.length = request.len();
         // The end of the output tells when it fails.
         let _ = self.input.send(request.into_bytes());
+    }
+
+    /// Like `answer`, for a request that takes long to send.
+    fn answer_to_long(&mut self, into: &mut dyn Write) -> io::Result<u8> {
+        /// Bytes in a second. A connection that is lost is noticed by `ssh`, long before.
+        const SLOWEST: u64 = 16 * 1024;
+        let usual = self.timeout;
+        self.timeout += Duration::from_secs(self.length as u64 / SLOWEST);
+        let answer = self.answer(into);
+        self.timeout = usual;
+        answer
     }
 
     /// Writes what the oldest open request printed `into` something. Returns its status.
@@ -1151,7 +1363,10 @@ impl Session {
                 let status = &self.received[at + end.len()..];
                 if let Some(length) = status.iter().position(|byte| *byte == b'\n') {
                     let status = str::from_utf8(&status[..length]).ok();
-                    let status = status.and_then(|status| status.parse().ok()).unwrap_or(1);
+                    let Some(status) = status.and_then(|status| status.parse().ok()) else {
+                        // The shell got only a part of what prints it.
+                        return Err(self.problem(ProblemKind::Lost, ""));
+                    };
                     into.write_all(&self.received[..at])?;
                     self.received.drain(..at + end.len() + length + 1);
                     self.asked -= 1;
