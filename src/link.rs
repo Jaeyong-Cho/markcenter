@@ -12,7 +12,7 @@ use crate::heading::{Fragment, Heading, NOT_IN_LINK};
 use crate::parse::{parse, range};
 use crate::search::comparable;
 use crate::target::Target;
-use crate::vault::is_document;
+use crate::vault::{document_path, is_document};
 
 /// What the address of a `[[name]]` starts with in the rendered view.
 const SCHEME: &str = "markcenter:";
@@ -374,6 +374,35 @@ impl Documents {
                 .or_else(|| candidates.iter().find(|document| document.ends_with(path)))
         };
         Some(&found?.path)
+    }
+
+    /// The path of the Document to create for a `[[name]]` in the one at `from` that leads nowhere,
+    /// so that it leads there: from the top of the Vault when it tells a folder, else beside `from`.
+    pub fn path_for(&self, from: &str, name: &str) -> String {
+        let path = document_path(name);
+        if let Some(path) = path.strip_prefix('/') {
+            return self.in_listed_folder(path);
+        }
+        if path.contains('/') {
+            return self.in_listed_folder(&path);
+        }
+        from[..from.len() - file_name(from).len()].to_owned() + &path
+    }
+
+    /// `path` with its folder as the path of another Document has it, which may differ in case.
+    fn in_listed_folder(&self, path: &str) -> String {
+        let Some((folder, name)) = path.rsplit_once('/') else {
+            return path.into();
+        };
+        let start = comparable(folder) + "/";
+        let mut all = self.by_name.values().flatten();
+        let Some(other) = all.find(|other| other.whole.starts_with(&start)) else {
+            return path.into();
+        };
+        let folders = folder.split('/').count();
+        let mut parts: Vec<&str> = other.path.split('/').take(folders).collect();
+        parts.push(name);
+        parts.join("/")
     }
 
     /// `path` as the Vault lists it, which may have its letters in parts.

@@ -4,6 +4,7 @@
 mod callout;
 mod editor;
 mod editor_link;
+mod files;
 mod find_bar;
 mod finder;
 mod media;
@@ -66,6 +67,8 @@ struct Markcenter {
     /// To tell the user what happens in the background.
     window: AnyWindowHandle,
     navigation: Navigation,
+    /// The path of a Document that was just created, until it is open.
+    new_document: Option<String>,
     find_bar: Option<FindBar>,
     /// Replacing one of these stops it.
     walk: Task<()>,
@@ -133,6 +136,7 @@ impl Markcenter {
             left: Vec::new(),
             window: window.window_handle(),
             navigation: Navigation::default(),
+            new_document: None,
             find_bar: None,
             walk: Task::ready(()),
             reading: Task::ready(()),

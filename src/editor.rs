@@ -88,6 +88,11 @@ impl OpenDocument {
         self.editor.is_none() && self.progress == Progress::Rest && self.problem.is_none()
     }
 
+    /// Whether the last save failed.
+    pub fn is_unsaved(&self) -> bool {
+        self.problem.is_some()
+    }
+
     /// Whether the last save came to an end, and all is in the file or kept as a Draft.
     fn safe(&self) -> bool {
         let kept = |problem: &Unsaved| problem.not_kept.is_none();
@@ -188,8 +193,8 @@ impl OpenDocument {
         cx.notify();
     }
 
-    /// Saves before it returns, for when the app quits.
-    fn save_now(&mut self, cx: &App) {
+    /// Saves before it returns, for when the app quits or the file goes.
+    pub fn save_now(&mut self, cx: &App) {
         if self.untouched() {
             return;
         }

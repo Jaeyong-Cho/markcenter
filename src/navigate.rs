@@ -239,6 +239,10 @@ impl Markcenter {
                         self.go(document, position, cx);
                         return;
                     }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        self.offer_document(document, window, cx);
+                        return;
+                    }
                     Err(error) => error,
                 }
             }
@@ -246,6 +250,11 @@ impl Markcenter {
                 "The documents of this vault are still being listed.",
                 "이 Vault의 문서 목록을 아직 읽고 있습니다.",
             )),
+            Lead::Missing(name) if matches!(self.listing, Listing::Listed) => {
+                let path = self.navigation.documents.path_for(path, &name);
+                self.offer_document(path, window, cx);
+                return;
+            }
             Lead::Missing(name) => io::Error::other(tr(
                 format!("No document is named “{name}”."),
                 format!("이름이 “{name}”인 문서가 없습니다."),
