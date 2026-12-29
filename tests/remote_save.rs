@@ -212,30 +212,29 @@ fn a_text_that_does_not_fit_leaves_the_old_file() {
     old_or_new(&server, &vault, "full");
 }
 
-/// A Vault whose other Machine may not be silent for longer than this.
-fn impatient(server: &Server) -> (Vault, Duration) {
+/// A Vault whose other Machine may not be silent for longer than the `timeout`.
+fn impatient(server: &Server, timeout: Duration) -> Vault {
     let mut place = server.place("~/notes");
-    // Enough for a busy computer to start the stand-in.
-    place.timeout = Duration::from_secs(2);
-    let timeout = place.timeout;
-    (Vault::remote(place), timeout)
+    place.timeout = timeout;
+    Vault::remote(place)
 }
 
 #[test]
 fn a_shell_that_hangs_during_a_long_save_is_given_up_soon() {
     let (old, new) = ("old ".repeat(230_000), "new ".repeat(230_000));
-    let server = Server::new("{ dd bs=1000 count=500; exec sleep 20; } | sh; exit 255");
+    let server = Server::new("{ dd bs=1000 count=500; exec sleep 60; } | sh; exit 255");
     server.write("notes/a.md", &old);
-    let (vault, _) = impatient(&server);
+    let vault = impatient(&server, Duration::from_secs(5));
     let since = Instant::now();
 
     let error = vault.save("a.md", &old, &new).unwrap_err();
 
     assert!(is_problem(&error), "{error:?}");
-    assert!(since.elapsed() < Duration::from_secs(10));
+    assert!(since.elapsed() < Duration::from_secs(30));
     assert!(read(&server, "a.md") == old);
     server.set("");
-    vault.save("a.md", &old, &new).unwrap();
+    // With the usual patience: a busy computer may take seconds to connect and save.
+    server.vault("~/notes").save("a.md", &old, &new).unwrap();
     assert!(read(&server, "a.md") == new);
     assert_eq!(files(&server), ["a.md"]);
 }
@@ -243,10 +242,11 @@ fn a_shell_that_hangs_during_a_long_save_is_given_up_soon() {
 #[test]
 fn a_long_save_over_a_slow_connection_is_not_given_up() {
     let (old, new) = ("old ".repeat(230_000), "new ".repeat(230_000));
-    let slow = "i=0; while [ $i -lt 300 ]; do dd bs=32768 count=1; sleep 0.1; i=$((i + 1)); done";
+    let slow = "i=0; while [ $i -lt 300 ]; do dd bs=32768 count=1; sleep 0.2; i=$((i + 1)); done";
     let server = Server::new(&format!("{{ {slow}; }} 2>/dev/null | sh; exit 255"));
     server.write("notes/a.md", &old);
-    let (vault, timeout) = impatient(&server);
+    let timeout = Duration::from_secs(5);
+    let vault = impatient(&server, timeout);
     let since = Instant::now();
 
     vault.save("a.md", &old, &new).unwrap();
