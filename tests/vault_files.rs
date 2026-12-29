@@ -307,3 +307,144 @@ fn deleting_what_is_gone_is_an_error() {
     // Nothing is there, so nothing reaches the trash of the system either.
     assert!(Vault::local(folders.folder.path()).delete("a.md").is_err());
 }
+
+#[test]
+fn what_is_renamed_is_there_whole_and_only_there() {
+    let folders = Folders::new(&["a.md", "guide/b.md", "guide/deep/picture.png"]);
+    let vault = folders.vault();
+
+    let renamed = vault.rename("a.md", "new/deep/첫 글.md").unwrap();
+    assert_eq!(renamed, folders.vault().documents().unwrap()[1]);
+    vault.rename("guide", "new/manual").unwrap();
+
+    assert_eq!(
+        folders.listed(),
+        [
+            "new/",
+            "new/deep/",
+            "new/deep/첫 글.md",
+            "new/manual/",
+            "new/manual/deep/",
+            "new/manual/b.md"
+        ]
+    );
+    assert_eq!(folders.read("new/deep/첫 글.md"), "a.md");
+    assert_eq!(
+        folders.read("new/manual/deep/picture.png"),
+        "guide/deep/picture.png"
+    );
+}
+
+#[test]
+fn nothing_is_replaced_by_what_is_renamed() {
+    let folders = Folders::new(&["a.md", "b.md", "guide/c.md"]);
+    let vault = folders.vault();
+    fs::create_dir(folders.folder.path().join("empty")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", folders.folder.path().join("broken.md")).unwrap();
+    let before = names(folders.folder.path());
+
+    for (from, to) in [
+        ("a.md", "b.md"),
+        ("a.md", "empty"),
+        ("guide", "empty"),
+        ("guide", "a.md"),
+        #[cfg(unix)]
+        ("a.md", "broken.md"),
+    ] {
+        let renamed = vault.rename(from, to);
+        assert!(
+            matches!(renamed, Err(CreateError::Exists)),
+            "{from} {to}: {renamed:?}"
+        );
+    }
+    assert_eq!(names(folders.folder.path()), before);
+    assert_eq!(folders.read("b.md"), "b.md");
+    assert_eq!(folders.read("guide/c.md"), "guide/c.md");
+}
+
+#[test]
+fn a_name_can_change_only_in_case() {
+    let folders = Folders::new(&["note.md", "guide/a.md", "x/b.md", "x/other.md"]);
+    let vault = folders.vault();
+    let one_case = folders.folder.path().join("NOTE.md").exists();
+
+    vault.rename("note.md", "Note.md").unwrap();
+    vault.rename("guide", "Guide").unwrap();
+    // Another item has the name, where the disk says so.
+    let taken = vault.rename("x/b.md", "x/OTHER.md");
+
+    assert_eq!(names(folders.folder.path()), ["Guide", "Note.md", "x"]);
+    assert_eq!(folders.read("Note.md"), "note.md");
+    assert_eq!(folders.read("x/other.md"), "x/other.md");
+    assert_eq!(matches!(taken, Err(CreateError::Exists)), one_case);
+    if !one_case {
+        // Then both can be there, and neither replaces the other.
+        folders.write("note.md", "second");
+        let renamed = vault.rename("note.md", "Note.md");
+        assert!(matches!(renamed, Err(CreateError::Exists)), "{renamed:?}");
+    }
+}
+
+#[test]
+fn a_folder_does_not_move_into_itself() {
+    let folders = Folders::new(&["guide/a.md", "guide 2/b.md"]);
+    let vault = folders.vault();
+    let one_case = folders.folder.path().join("GUIDE").exists();
+
+    let mut inside = vec!["guide/x", "guide/deep/er/x"];
+    if one_case {
+        inside.push("GUIDE/deep/x");
+    }
+    for to in inside {
+        let renamed = vault.rename("guide", to);
+        assert!(matches!(renamed, Err(CreateError::Inside)), "{renamed:?}");
+    }
+    assert_eq!(names(&folders.folder.path().join("guide")), ["a.md"]);
+    // This is another folder.
+    vault.rename("guide", "guide 2/guide").unwrap();
+}
+
+#[test]
+fn a_rename_that_fails_leaves_no_folders() {
+    let folders = Folders::new(&["a.md", "b?.md"]);
+    let vault = folders.vault();
+
+    match vault.rename("gone.md", "x/y/gone.md") {
+        Err(CreateError::Failed(error)) => assert_eq!(error.kind(), ErrorKind::NotFound),
+        other => panic!("{other:?}"),
+    }
+    let bad = vault.rename("a.md", "x/a?.md");
+    assert!(matches!(
+        bad,
+        Err(CreateError::Name(BadName::Character('?')))
+    ));
+    assert_eq!(names(folders.folder.path()), ["a.md", "b?.md"]);
+    // What had such a name before may keep it.
+    vault.rename("b?.md", "x/b?.md").unwrap();
+}
+
+#[test]
+fn what_git_would_ignore_stays_where_it_is() {
+    let folders = Folders::new(&["a.md", "guide/b.md"]);
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(folders.folder.path())
+        .status();
+    assert!(git.unwrap().success());
+    folders.write(".gitignore", "build/\ndraft*\n");
+    let vault = folders.vault();
+
+    for (from, to) in [
+        ("a.md", "draft.md"),
+        ("a.md", "x/draft.md"),
+        ("guide", "build"),
+    ] {
+        let renamed = vault.rename(from, to);
+        assert!(
+            matches!(renamed, Err(CreateError::Ignored)),
+            "{from} {to}: {renamed:?}"
+        );
+    }
+    assert_eq!(folders.listed(), ["guide/", "guide/b.md", "a.md"]);
+}

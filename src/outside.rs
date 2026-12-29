@@ -16,6 +16,7 @@ use markcenter::compare::{Edits, patch};
 use markcenter::document::{Document, Theirs};
 use markcenter::language::tr;
 use markcenter::link::Documents;
+use markcenter::rename::Plan;
 use markcenter::vault::{Entry, Vault, add_documents, is_document, is_within};
 use markcenter::view_text::ViewText;
 use markcenter::watch::{Changes, Watch, watch};
@@ -42,6 +43,8 @@ pub struct Outside {
     comparison: Option<Comparison>,
     /// The paths of the Documents that have a Draft. `None` until the Vault is listed.
     drafts: Option<HashSet<String>>,
+    /// The move that the tree still has to follow.
+    moved: Option<Arc<Plan>>,
     /// Replacing one of these stops it.
     _reports: Option<Task<()>>,
     listing: Option<Task<()>>,
@@ -64,23 +67,27 @@ enum Compared {
 }
 
 /// A Document as its file has it now.
-struct Newer {
-    document: Arc<Document>,
-    view: ViewText,
+pub struct Newer {
+    pub document: Arc<Document>,
+    pub view: ViewText,
     /// What changed in its text, and in the source that the editor shows.
-    edits: Edits,
-    source_edits: Edits,
+    pub edits: Edits,
+    pub source_edits: Edits,
 }
 
 impl Newer {
     /// `None` when the app cannot show it.
     fn than(old: &Document) -> io::Result<Option<Self>> {
-        Ok(old.read_again()?.map(|new| Self {
+        Ok(old.read_again()?.map(|new| Self::between(old, new)))
+    }
+
+    pub fn between(old: &Document, new: Document) -> Self {
+        Self {
             view: ViewText::of(&new.text()),
             edits: Edits::between(&old.text(), &new.text()),
             source_edits: Edits::between(&old.source(), &new.source()),
             document: Arc::new(new),
-        }))
+        }
     }
 }
 
@@ -90,6 +97,19 @@ impl Outside {
         if let Some(watch) = &self.watch {
             watch.check();
         }
+    }
+
+    /// The Drafts are now at the paths after the move, and so are the folders in the tree once it is
+    /// filled again.
+    pub fn follow_move(&mut self, plan: Arc<Plan>) {
+        if let Some(drafts) = &mut self.drafts {
+            *drafts = drafts.iter().map(|path| plan.path(path)).collect();
+        }
+        self.moved = Some(plan);
+    }
+
+    pub fn take_move(&mut self) -> Option<Arc<Plan>> {
+        self.moved.take()
     }
 }
 
@@ -137,7 +157,10 @@ impl Markcenter {
         }
         if let Some(entries) = changes.entries {
             self.outside.listed = true;
-            self.list(Task::ready(Ok(entries)), None, cx);
+            // After a move by the app all is listed anew.
+            if !self.moving {
+                self.list(Task::ready(Ok(entries)), None, cx);
+            }
         }
         self.read_links(&changes.files, cx);
         let Some(vault) = self.opened_vault() else {
@@ -146,6 +169,9 @@ impl Markcenter {
         let others = changes.files.iter().map(|file| vault.file(file));
         let others: HashSet<_> = others.filter(|file| !is_document(file)).collect();
         media::refresh_files(&others, cx);
+        if self.moving {
+            return;
+        }
         let Some(path) = self.opened_document().map(str::to_owned) else {
             return;
         };

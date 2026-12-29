@@ -11,14 +11,14 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use crate::heading::{Fragment, Heading, NOT_IN_LINK};
 use crate::parse::{parse, range};
 use crate::search::comparable;
-use crate::target::Target;
+use crate::target::{self, Target};
 use crate::vault::{document_path, is_document};
 
 /// What the address of a `[[name]]` starts with in the rendered view.
 const SCHEME: &str = "markcenter:";
 
 /// What is encoded in the address of a standard Link.
-const NOT_IN_ADDRESS: &AsciiSet = &NON_ALPHANUMERIC
+pub(crate) const NOT_IN_ADDRESS: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')
@@ -213,7 +213,7 @@ fn other_syntax(node: &Node, found: &mut Vec<(Range<usize>, bool)>) {
 }
 
 /// The parts of what is in the brackets of a `[[name|label]]`. In a table the bar is escaped.
-fn target_and_label(inner: &str) -> (&str, Option<&str>) {
+pub(crate) fn target_and_label(inner: &str) -> (&str, Option<&str>) {
     match inner.split_once('|') {
         Some((target, label)) => {
             let label = label.trim();
@@ -277,7 +277,7 @@ pub(crate) fn as_standard(written: &str, to: &Destination) -> String {
 }
 
 /// `text` as Markdown that shows it.
-fn escaped(text: &str) -> String {
+pub(crate) fn escaped(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_ascii_punctuation() {
@@ -397,6 +397,24 @@ impl Documents {
                 }
                 target => Lead::Other(target),
             },
+        }
+    }
+
+    /// The path that a Link in the Document at `from` leads to, which starts with `../` outside of
+    /// the Vault. `None` for one to the web, to nowhere, or within its own Document.
+    pub(crate) fn path_to(&self, from: &str, to: &Destination) -> Option<String> {
+        match to {
+            Destination::Name { name, .. } if name.is_empty() => None,
+            Destination::Name { name, .. } => self.named(from, name).map(str::to_owned),
+            Destination::Url(url) if url.is_empty() || url.starts_with(['?', '#']) => None,
+            Destination::Url(url) => {
+                let path = target::path_to(from, url)?;
+                Some(if is_document(Path::new(&path)) {
+                    self.listed(path)
+                } else {
+                    path
+                })
+            }
         }
     }
 

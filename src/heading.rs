@@ -87,7 +87,7 @@ fn push_text(node: &Node, text: &mut String) {
 }
 
 /// What GitHub makes of the `text` of a heading, before it tells those that repeat apart.
-fn anchor(text: &str) -> String {
+pub(crate) fn anchor(text: &str) -> String {
     comparable(text)
         .chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))

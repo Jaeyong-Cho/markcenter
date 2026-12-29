@@ -70,6 +70,11 @@ impl Outline {
     pub fn forget_vault(&mut self) {
         *self = Self::default();
     }
+
+    /// The Document is now at `path`. Its Backlinks are the same.
+    pub fn follow_document(&mut self, path: &str) {
+        self.document = self.document.take().map(|_| path.into());
+    }
 }
 
 impl Markcenter {

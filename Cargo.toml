@@ -38,6 +38,13 @@ toml_edit = "0.25"
 # Its last release: it is no longer maintained. Used in one place, `Trash` in src/vault.rs.
 trash = "=5.4.2"
 
+# To rename without replacing what is there, which the standard library cannot.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [build-dependencies]
 embed-resource = "3"
 

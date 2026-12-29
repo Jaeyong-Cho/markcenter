@@ -25,6 +25,7 @@ use markcenter::history::History;
 use markcenter::language::tr;
 use markcenter::layout::Mode;
 use markcenter::link::{Destination, Documents, Lead, Place};
+use markcenter::rename::Plan;
 use markcenter::view_text::heading_marked;
 
 use crate::open::{Content, Listing, select};
@@ -83,6 +84,13 @@ impl Navigation {
     pub fn set_documents(&mut self, documents: Documents) {
         self.documents = Arc::new(documents);
         self.marked = None;
+    }
+
+    /// Has back and forward lead to what moved.
+    pub fn follow_move(&mut self, plan: &Plan) {
+        for stop in self.history.places() {
+            stop.document = plan.path(&stop.document);
+        }
     }
 
     pub fn documents(&self) -> Arc<Documents> {
@@ -224,12 +232,18 @@ impl Markcenter {
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.moving {
+            return;
+        }
         let stop = self.stop(cx);
         let stop = stop.and_then(|left| self.navigation.history.back(left));
         self.return_to(stop, cx);
     }
 
     fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if self.moving {
+            return;
+        }
         let stop = self.stop(cx);
         let stop = stop.and_then(|left| self.navigation.history.forward(left));
         self.return_to(stop, cx);

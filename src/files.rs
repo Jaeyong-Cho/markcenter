@@ -98,7 +98,16 @@ pub fn menu(
                 }),
             ))
         });
-    menu.separator().item(
+    let moved = path.clone();
+    menu.item(
+        PopupMenuItem::new(tr("Rename or move…", "이름 바꾸기 또는 옮기기…"))
+            .icon(IconName::Pencil)
+            .on_click(window.listener_for(app, move |app, _, window, cx| {
+                app.ask_to_move(moved.clone(), folder, window, cx);
+            })),
+    )
+    .separator()
+    .item(
         PopupMenuItem::new(tr("Move to the trash", "휴지통으로 이동"))
             .icon(IconName::Trash)
             .danger()
@@ -512,7 +521,7 @@ fn not_deleted() -> &'static str {
     )
 }
 
-fn why_not_created(error: &CreateError) -> String {
+pub fn why_not_created(error: &CreateError) -> String {
     let why = match error {
         CreateError::Name(BadName::Empty) => tr("Type a name.", "이름을 입력하세요."),
         CreateError::Name(BadName::Hidden) => tr(
@@ -542,6 +551,10 @@ fn why_not_created(error: &CreateError) -> String {
         CreateError::Ignored => tr(
             "Git ignores this name here, so the vault would not show it.",
             "여기서는 git이 무시하는 이름이라 Vault에 보이지 않습니다.",
+        ),
+        CreateError::Inside => tr(
+            "A folder cannot be moved into itself.",
+            "폴더를 그 폴더 안으로 옮길 수 없습니다.",
         ),
         CreateError::Failed(error) => return error.to_string(),
     };
