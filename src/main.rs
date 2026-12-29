@@ -3,6 +3,7 @@
 
 mod callout;
 mod editor;
+mod editor_link;
 mod find_bar;
 mod finder;
 mod media;

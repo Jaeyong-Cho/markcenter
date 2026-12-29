@@ -26,9 +26,9 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Has the keys work in the `editor`, which `field` holds.
-pub fn with_keys(field: Div, editor: &Entity<EditorState>) -> Div {
-    let entered = editor.clone();
+/// Has the keys work in the `editor` of the `document`, which `field` holds.
+pub fn with_keys(field: Div, document: &Entity<OpenDocument>, editor: &Entity<EditorState>) -> Div {
+    let (document, entered) = (document.clone(), editor.clone());
     field
         // Before the editor starts a new line by itself.
         .capture_action(move |key: &Enter, window, cx| {
@@ -38,7 +38,7 @@ pub fn with_keys(field: Div, editor: &Entity<EditorState>) -> Div {
                 // The field to find something is in the editor too.
                 || !state.focus_handle(cx).is_focused(window)
                 // Enter takes what is suggested, or ends the letter that is being composed.
-                || state.completion_menu_state().open
+                || document.read(cx).is_suggesting(cx)
                 || state.is_composing()
                 || state.selections().len() > 1
             {
@@ -85,11 +85,12 @@ impl OpenDocument {
         &mut self,
         at: usize,
         letter: &str,
+        app: WeakEntity<Markcenter>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let at = self.document.to_source(at);
-        let editor = self.editor(window, cx);
+        let editor = self.editor(app, window, cx);
         editor.update(cx, |editor, cx| {
             let edit = Edit {
                 range: at..at + 1,
@@ -132,9 +133,10 @@ impl Markcenter {
         text.update(cx, |text, cx| text.set_text(&view.text, cx));
         // The view has this one already.
         *changes += 1;
+        let app = cx.weak_entity();
         let letter = if task.checked() { "x" } else { " " };
         document.update(cx, |document, cx| {
-            document.replace_letter(at, letter, window, cx);
+            document.replace_letter(at, letter, app, window, cx);
         });
     }
 }

@@ -9,6 +9,7 @@ pub mod layout;
 pub mod link;
 mod parse;
 pub mod search;
+pub mod suggest;
 pub mod target;
 pub mod update;
 pub mod vault;

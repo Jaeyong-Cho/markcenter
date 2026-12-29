@@ -22,6 +22,7 @@ use markcenter::vault::SaveError;
 use markcenter::view_text::ViewText;
 
 use crate::Markcenter;
+use crate::editor_link::suggest_links;
 use crate::navigate::Position;
 use crate::open::{Content, notify};
 use crate::problem::problem;
@@ -108,7 +109,17 @@ impl OpenDocument {
         Some(self.document.from_source(editor.cursor()))
     }
 
-    pub fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+    /// `None` until it is first edited.
+    pub fn open_editor(&self) -> Option<&Entity<EditorState>> {
+        self.editor.as_ref()
+    }
+
+    pub fn editor(
+        &mut self,
+        app: WeakEntity<Markcenter>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
         if let Some(editor) = &self.editor {
             return editor.clone();
         }
@@ -122,6 +133,7 @@ impl OpenDocument {
                 .default_value(source);
             let colors = |_: &str| Some(Box::<Colors>::default() as Box<dyn InputHighlighter>);
             editor.set_highlighter_factory(Rc::new(colors), cx);
+            suggest_links(&mut editor, app, self.document.clone());
             editor.set_selected_range(self.caret..self.caret, cx);
             editor
         });
@@ -302,7 +314,8 @@ impl Markcenter {
         };
         if self.mode == Mode::Read {
             self.mode = Mode::Edit;
-            let editor = document.update(cx, |document, cx| document.editor(window, cx));
+            let app = cx.weak_entity();
+            let editor = document.update(cx, |document, cx| document.editor(app, window, cx));
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         } else {
             window.blur(cx);
@@ -351,16 +364,26 @@ impl Markcenter {
             return None;
         }
         let document = self.open_editor()?.clone();
-        let editor = document.update(cx, |document, cx| document.editor(window, cx));
+        let app = cx.weak_entity();
+        let editor = document.update(cx, |document, cx| document.editor(app, window, cx));
+        let follow = cx.listener(|this, event: &MouseDownEvent, window, cx| {
+            if event.button == MouseButton::Left && event.modifiers == Modifiers::secondary_key(cx)
+            {
+                cx.stop_propagation();
+                this.follow_link_in_source(event.position, window, cx);
+            }
+        });
         let field = div().flex_1().min_h_0().px_5().py_2();
         Some(
-            typing::with_keys(field, &editor).child(
-                Editor::new(&editor)
-                    // Has the background of the window.
-                    .appearance(false)
-                    .h(relative(1.))
-                    .aria_label(tr("Source", "원문")),
-            ),
+            typing::with_keys(field, &document, &editor)
+                .capture_any_mouse_down(follow)
+                .child(
+                    Editor::new(&editor)
+                        // Has the background of the window.
+                        .appearance(false)
+                        .h(relative(1.))
+                        .aria_label(tr("Source", "원문")),
+                ),
         )
     }
 

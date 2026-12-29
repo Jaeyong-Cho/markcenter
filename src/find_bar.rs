@@ -53,8 +53,9 @@ impl Markcenter {
             return;
         }
         if self.mode == Mode::Edit {
-            let editor = document.update(cx, |document, cx| document.editor(window, cx));
-            editor.update(cx, |editor, cx| editor.open_search(false, cx));
+            if let Some(editor) = document.read(cx).open_editor().cloned() {
+                editor.update(cx, |editor, cx| editor.open_search(false, cx));
+            }
             return;
         }
         let bar = self.find_bar.get_or_insert_with(|| {
