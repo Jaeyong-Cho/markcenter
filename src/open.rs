@@ -93,11 +93,21 @@ impl Markcenter {
         self.vault.as_ref()
     }
 
+    /// Whether the `vault` that the user agreed to change is still the open one. The list of Vaults can
+    /// change while a dialog is open.
+    pub fn check_open(&self, vault: &Vault) -> io::Result<()> {
+        if self.opened_vault() == Some(vault) {
+            return Ok(());
+        }
+        Err(io::Error::other(tr(
+            "This vault is no longer open, so nothing was changed.",
+            "이 Vault가 더 이상 열려 있지 않아 아무것도 바꾸지 않았습니다.",
+        )))
+    }
+
     /// Whether the open Vault is on another Machine.
     pub fn is_elsewhere(&self) -> bool {
-        self.vault
-            .as_ref()
-            .is_some_and(|vault| vault.host().is_some())
+        self.vault.as_ref().is_some_and(Vault::is_elsewhere)
     }
 
     pub fn opened_document(&self) -> Option<&str> {
@@ -120,6 +130,11 @@ impl Markcenter {
     /// Opens the `vault`, and the `document` in it.
     pub fn open_vault(&mut self, vault: Vault, document: Option<String>, cx: &mut Context<Self>) {
         self.close_vault(cx);
+        if !vault.is_elsewhere()
+            && let Err(error) = drafts().adopt(&vault.id())
+        {
+            eprintln!("Some drafts cannot be moved: {error}");
+        }
         let Address { host, path } = vault.address();
         self.layout.opened = Some(Opened {
             host,

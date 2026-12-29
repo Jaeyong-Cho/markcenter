@@ -183,7 +183,8 @@ impl Markcenter {
         };
         // It may have been missing for lack of a connection.
         let retry = mended && matches!(self.content, Content::Failed(_));
-        if !changes.files.contains(&path) && !retry {
+        let changed = changes.files.contains(&path) || changes.unlisted.contains(&path);
+        if !changed && !retry {
             return;
         }
         if self.navigation.is_reading() {

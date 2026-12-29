@@ -172,6 +172,8 @@ post-merge) # git hook: remove the worktree and branch of work that is now in de
     while IFS=$'\t' read -r dir branch; do
       [[ $dir == "$PWD"/.claude/worktrees/* ]] || continue
       git merge-base --is-ancestor "$branch" develop || continue
+      # A branch that was just created is in develop too.
+      git log -g --format=%gs "$branch" -- | grep -E '^(commit|cherry-pick)' >/dev/null || continue
       [[ -z $(git -C "$dir" status --porcelain) ]] || continue
       git worktree remove "$dir" && git branch -d "$branch"
     done

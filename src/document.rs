@@ -2,12 +2,12 @@
 
 use std::io;
 use std::iter;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use crate::compare::Edits;
 use crate::draft::{Draft, Drafts, Pending};
 use crate::remote::Problem;
-use crate::vault::{SaveError, Vault};
+use crate::vault::{SaveError, Vault, lock};
 
 /// A Document that the user has open. It can be saved from any thread.
 #[derive(Debug)]
@@ -99,6 +99,7 @@ impl Document {
     /// Opens the Document at `path` in the `vault`, with its Draft if one is kept. `None` when the
     /// app cannot show it, as `Vault::read` says.
     pub fn open(vault: Vault, path: String, drafts: Drafts) -> io::Result<Option<Self>> {
+        vault.follow(&path);
         let draft = drafts.load(&vault.id(), &path)?;
         let (base, text) = match (vault.read(&path), draft) {
             (Ok(Some(text)), Some(draft))
@@ -184,7 +185,7 @@ impl Document {
             return Ok(false);
         }
         // On this computer nothing waits: a save works or fails.
-        let asked = base.asked.as_ref().filter(|_| self.vault.host().is_some());
+        let asked = base.asked.as_ref().filter(|_| self.vault.is_elsewhere());
         self.drafts.keep(&Draft {
             vault: self.vault.id(),
             document: self.path.clone(),
@@ -261,10 +262,11 @@ impl Document {
     /// that is under way.
     pub fn is_changed_outside(&self) -> bool {
         let _turn = lock(&self.turn);
-        let base = lock(&self.base).clone();
-        match self.vault.read(&self.path) {
-            Ok(Some(text)) => base.deleted || text != base.text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => !base.deleted,
+        let theirs = self.read_theirs();
+        let base = lock(&self.base);
+        match theirs {
+            Ok(Theirs::Text(text)) => base.deleted || text != base.text,
+            Ok(Theirs::Deleted) => !base.deleted,
             _ => true,
         }
     }
@@ -303,7 +305,13 @@ impl Document {
     fn read_theirs(&self) -> io::Result<Theirs> {
         match self.vault.read(&self.path) {
             Ok(Some(theirs)) => Ok(Theirs::Text(theirs)),
-            Ok(None) => Ok(Theirs::NoText),
+            // A save of the app can make it too long.
+            Ok(None) => {
+                let base = lock(&self.base).clone();
+                let mut own = iter::once(base.text).chain(base.sent);
+                let own = own.find(|text| self.vault.holds(&self.path, text));
+                Ok(own.map_or(Theirs::NoText, Theirs::Text))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Theirs::Deleted),
             Err(error) => Err(error),
         }
@@ -397,7 +405,7 @@ impl Document {
         let mut base = lock(&self.base);
         if !base.sent.iter().any(|sent| sent == text) {
             base.sent.push(text.into());
-            if self.vault.host().is_some()
+            if self.vault.is_elsewhere()
                 && let Err(error) = self.keep_with(&base)
             {
                 // It is still in memory.
@@ -430,22 +438,21 @@ impl Document {
     }
 }
 
-/// Deletes the Document or folder at `path` as `Vault::delete` does, then drops the Drafts of what was in it:
-/// kept, they would turn up in a new Document of the same name. The user has to agree to that.
+/// Deletes the Document or folder at `path` as `Vault::delete` does, then drops the Drafts of what was
+/// in it: kept, they would turn up in a new Document of the same name. The user has to agree to that.
+/// Of what was deleted outside the app, it only drops the Drafts.
 pub fn delete(vault: &Vault, path: &str, drafts: &Drafts) -> io::Result<()> {
     let within = drafts.within(&vault.id(), path)?;
-    vault.delete(path)?;
+    match vault.delete(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !within.is_empty() => {}
+        deleted => deleted?,
+    }
     for document in within {
         if let Err(error) = drafts.discard(&vault.id(), &document) {
             eprintln!("{document}: {error}");
         }
     }
     Ok(())
-}
-
-/// Also after a panic elsewhere: the text in it is whole, and must not be lost.
-fn lock<T>(text: &Mutex<T>) -> MutexGuard<'_, T> {
-    text.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The `text` with `\n` as its only line break.

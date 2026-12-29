@@ -30,6 +30,7 @@ macro_rules! on_each_machine {
 on_each_machine! {
     a_vault_lists_folders_first_then_documents_by_name,
     hidden_items_and_those_git_ignores_are_left_out,
+    what_git_tracks_is_listed_although_a_rule_ignores_it,
     /// Creating a symlink takes a privilege on Windows.
     #[cfg(unix)]
     folders_behind_a_symlink_are_left_out_but_not_documents,
@@ -132,7 +133,9 @@ fn hidden_items_and_those_git_ignores_are_left_out(open: Open) {
         .current_dir(dir.path())
         .status();
     assert!(git.unwrap().success());
-    write(dir.path(), ".gitignore", "build/\ndraft.md\n");
+    // Hidden also when a rule includes it again.
+    let rules = "build/\ndraft.md\n!.hidden.md\n!.obsidian/\n";
+    write(dir.path(), ".gitignore", rules);
     write(dir.path(), "docs/.gitignore", "/private.md\n");
     write(dir.path(), ".git/info/exclude", "excluded.md\n");
     // Means something to other programs, not to git.
@@ -144,6 +147,77 @@ fn hidden_items_and_those_git_ignores_are_left_out(open: Open) {
     );
     // Also when the Vault is a folder within the repository.
     assert_eq!(listed(&open(&dir.path().join("docs"))), ["kept.md"]);
+}
+
+fn git(folder: &Path, args: &[&str]) {
+    let git = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .current_dir(folder)
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "{git:?}");
+}
+
+fn what_git_tracks_is_listed_although_a_rule_ignores_it(open: Open) {
+    let dir = folder_with(&[
+        "notes/.hidden/a.md",
+        "notes/build/deep/tracked.md",
+        "notes/build/tracked.png",
+        "notes/build/untracked.md",
+        "notes/gone.md",
+        "notes/inner/tracked.md",
+        "notes/inner/untracked.md",
+        "notes/plain.md",
+        "notes/메모.md",
+        "tracked.md",
+    ]);
+    let notes = dir.path().join("notes");
+    let long = format!("build/{}.md", "long".repeat(25));
+    write(&notes, &long, "");
+    let inner = notes.join("inner");
+    git(&inner, &["init", "-q"]);
+    git(&inner, &["add", "tracked.md"]);
+    write(&inner, ".gitignore", "*.md\n");
+    git(dir.path(), &["init", "-q"]);
+    let tracked = [".hidden/a.md", "build/deep", "build/tracked.png", &long];
+    for file in tracked
+        .into_iter()
+        .chain(["gone.md", "plain.md", "메모.md"])
+    {
+        git(&notes, &["add", file]);
+    }
+    fs::remove_file(notes.join("gone.md")).unwrap();
+    write(
+        dir.path(),
+        ".gitignore",
+        "build/\n메모.md\ngone.md\n.hidden\n",
+    );
+
+    let expected = [
+        "build/",
+        "build/deep/",
+        "build/deep/tracked.md",
+        &long,
+        "inner/",
+        "inner/tracked.md",
+        "plain.md",
+        "메모.md",
+    ];
+    // In every form that git writes it.
+    for version in ["2", "4", "3"] {
+        git(dir.path(), &["update-index", "--index-version", version]);
+        if version == "3" {
+            // Takes the flags that only this version has.
+            git(&notes, &["update-index", "--skip-worktree", "plain.md"]);
+        }
+        assert_eq!(listed(&open(&notes)), expected, "version {version}");
+    }
+
+    git(dir.path(), &["commit", "-qm", "one"]);
+    git(dir.path(), &["worktree", "add", "-q", "tree"]);
+    let tree = listed(&open(&dir.path().join("tree/notes")));
+    assert!(tree.contains(&"build/deep/tracked.md".into()), "{tree:?}");
 }
 
 #[cfg(unix)]

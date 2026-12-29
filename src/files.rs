@@ -116,6 +116,7 @@ pub fn menu(
 /// Asks for the name of what to create.
 struct NameForm {
     app: WeakEntity<Markcenter>,
+    vault: Vault,
     new: New,
     /// The path of the folder that gets it. Empty for the Vault itself.
     parent: String,
@@ -141,7 +142,10 @@ impl NameForm {
             format!("{}/{name}", self.parent)
         };
         let new = self.new;
-        let created = self.app.update(cx, |app, cx| app.create(new, path, cx));
+        let vault = self.vault.clone();
+        let created = self
+            .app
+            .update(cx, |app, cx| app.create(new, vault, path, cx));
         cx.spawn_in(window, async move |form, cx| {
             let Ok(created) = created else {
                 return;
@@ -207,6 +211,9 @@ impl Markcenter {
         if !self.can_change_items(window, cx) {
             return;
         }
+        let Some(vault) = self.opened_vault().cloned() else {
+            return;
+        };
         let place = if parent.is_empty() {
             tr("At the top of the vault", "Vault 맨 위").to_owned()
         } else {
@@ -214,6 +221,7 @@ impl Markcenter {
         };
         let form = NameForm {
             app: cx.weak_entity(),
+            vault,
             new,
             parent,
             input: cx.new(|cx| InputState::new(window, cx).placeholder(tr("Name", "이름"))),
@@ -251,12 +259,15 @@ impl Markcenter {
         if !self.can_change_items(window, cx) {
             return;
         }
+        let Some(vault) = self.opened_vault().cloned() else {
+            return;
+        };
         let app = cx.entity();
         // Once the click is handled, or the text takes the focus from the dialog.
         window.defer(cx, move |window, cx| {
             window.close_all_dialogs(cx);
             window.open_alert_dialog(cx, move |dialog, _, _| {
-                let (app, new) = (app.clone(), path.clone());
+                let (app, vault, new) = (app.clone(), vault.clone(), path.clone());
                 dialog
                     .confirm()
                     .title(tr("Create this document?", "이 문서를 만들까요?"))
@@ -267,15 +278,23 @@ impl Markcenter {
                     .ok_text(tr("Create", "만들기"))
                     .cancel_text(tr("Cancel", "취소"))
                     .on_ok(move |_, window, cx| {
-                        app.update(cx, |app, cx| app.create_linked(new.clone(), window, cx));
+                        app.update(cx, |app, cx| {
+                            app.create_linked(vault.clone(), new.clone(), window, cx);
+                        });
                         true
                     })
             });
         });
     }
 
-    fn create_linked(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
-        let created = self.create(New::Document, path, cx);
+    fn create_linked(
+        &mut self,
+        vault: Vault,
+        path: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let created = self.create(New::Document, vault, path, cx);
         cx.spawn_in(window, async move |app, cx| {
             if let Err(error) = created.await {
                 // Fails only once the window is gone.
@@ -290,16 +309,17 @@ impl Markcenter {
         .detach();
     }
 
-    /// Creates what belongs at `path` in the open Vault, and shows it.
+    /// Creates what belongs at `path` in the `vault`, if that is still open, and shows it.
     fn create(
         &mut self,
         new: New,
+        vault: Vault,
         path: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), CreateError>> {
-        let Some(vault) = self.opened_vault().cloned() else {
-            return Task::ready(Ok(()));
-        };
+        if let Err(error) = self.check_open(&vault) {
+            return Task::ready(Err(error.into()));
+        }
         // Another Machine can take long.
         let created = smol::unblock({
             let vault = vault.clone();
@@ -351,8 +371,9 @@ impl Markcenter {
         });
     }
 
-    /// Moves the Document or folder at `path` to the trash. Asks before when that loses a Draft, or
-    /// takes along what the tree does not show, and always on another Machine, which has no trash.
+    /// Moves the Document or folder at `path` to the trash. Asks before when that loses a Draft, which
+    /// may be all that is left, or takes along what the tree does not show, and always on another
+    /// Machine, which has no trash.
     fn ask_to_delete(
         &mut self,
         path: String,
@@ -388,11 +409,20 @@ impl Markcenter {
             }
         };
         waiting.retain(|document| is_within(document, &path));
-        if unsaved.is_empty() && !folder && vault.host().is_none() {
-            self.delete(path, window, cx);
+        if unsaved.is_empty() && !folder && !vault.is_elsewhere() {
+            self.delete(vault, path, window, cx);
             return;
         }
-        let mut description = if let Some(host) = vault.host() {
+        // The tree shows it for its Draft.
+        let gone = !folder
+            && !unsaved.is_empty()
+            && matches!(vault.find(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
+        let mut description = if gone {
+            tr(
+                format!("“{path}” was already deleted outside the app."),
+                format!("“{path}”는 이미 앱 밖에서 지워졌습니다."),
+            )
+        } else if let Some(host) = vault.host() {
             let what = if folder {
                 tr(
                     format!("“{path}” and all that is in it, also files not shown here,"),
@@ -424,34 +454,47 @@ impl Markcenter {
         if !unsaved.is_empty() {
             let documents = Vec::from_iter(unsaved).join(", ");
             description += &tr(
-                format!(" Unsaved changes are lost: {documents}"),
-                format!(" 저장하지 않은 변경은 사라집니다: {documents}"),
+                format!("\nUnsaved changes are lost: {documents}"),
+                format!("\n저장하지 않은 변경은 사라집니다: {documents}"),
             );
         }
         if !waiting.is_empty() {
             let documents = waiting.join(", ");
             description += &tr(
-                format!(" Saves that still wait are dropped: {documents}"),
-                format!(" 아직 기다리는 저장은 취소됩니다: {documents}"),
+                format!("\nSaves that still wait are dropped: {documents}"),
+                format!("\n아직 기다리는 저장은 취소됩니다: {documents}"),
             );
         }
-        if vault.host().is_some() {
-            self.ask_to_delete_for_good(path, description, window, cx);
+        if vault.is_elsewhere() && !gone {
+            self.ask_to_delete_for_good(vault, path, description, window, cx);
             return;
         }
+        let (title, ok) = if gone {
+            (
+                tr("Discard your changes?", "내 변경을 버릴까요?"),
+                tr("Discard", "버리기"),
+            )
+        } else {
+            (
+                tr("Move to the trash?", "휴지통으로 옮길까요?"),
+                tr("Move", "옮기기"),
+            )
+        };
         let app = cx.entity();
         window.close_all_dialogs(cx);
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (app, path) = (app.clone(), path.clone());
+            let (app, vault, path) = (app.clone(), vault.clone(), path.clone());
             dialog
                 .confirm()
-                .title(tr("Move to the trash?", "휴지통으로 옮길까요?"))
+                .title(title)
                 .description(description.clone())
-                .ok_text(tr("Move", "옮기기"))
+                .ok_text(ok)
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text(tr("Cancel", "취소"))
                 .on_ok(move |_, window, cx| {
-                    app.update(cx, |app, cx| app.delete(path.clone(), window, cx));
+                    app.update(cx, |app, cx| {
+                        app.delete(vault.clone(), path.clone(), window, cx);
+                    });
                     true
                 })
         });
@@ -461,6 +504,7 @@ impl Markcenter {
     /// the Enter key by itself.
     fn ask_to_delete_for_good(
         &self,
+        vault: Vault,
         path: String,
         description: String,
         window: &mut Window,
@@ -469,7 +513,7 @@ impl Markcenter {
         let app = cx.entity();
         window.close_all_dialogs(cx);
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (app, path) = (app.clone(), path.clone());
+            let (app, vault, path) = (app.clone(), vault.clone(), path.clone());
             // The first one has the focus.
             let cancel = Button::new("cancel")
                 .label(tr("Cancel", "취소"))
@@ -479,7 +523,9 @@ impl Markcenter {
                 .label(tr("Delete for good", "완전히 지우기"))
                 .on_click(move |_, window, cx| {
                     window.close_dialog(cx);
-                    app.update(cx, |app, cx| app.delete(path.clone(), window, cx));
+                    app.update(cx, |app, cx| {
+                        app.delete(vault.clone(), path.clone(), window, cx);
+                    });
                 });
             dialog
                 .confirm()
@@ -502,10 +548,11 @@ impl Markcenter {
         }
     }
 
-    fn delete(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
-        let Some(vault) = self.opened_vault().cloned() else {
+    fn delete(&mut self, vault: Vault, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.check_open(&vault) {
+            notify(self.not_deleted(), error, window, cx);
             return;
-        };
+        }
         let taken = self.take_within(&path, cx);
         let edited = taken.edited.iter();
         let edited: Vec<_> = edited.map(|open| open.read(cx).document.clone()).collect();

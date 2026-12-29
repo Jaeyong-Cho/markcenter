@@ -41,4 +41,22 @@ codesign --force --sign - "$app"
 mkdir "$work/dmg"
 cp -R "$app" "$work/dmg/"
 ln -s /Applications "$work/dmg/Applications"
-hdiutil create -quiet -ov -volname markcenter -srcfolder "$work/dmg" -format UDZO "$1/markcenter-macos-arm64.dmg"
+# In steps, since `hdiutil create` attaches the image to fill it. That sometimes stays, or hangs.
+hdiutil makehybrid -quiet -hfs -hfs-volume-name markcenter -o "$work/image.dmg" "$work/dmg"
+# It notes for each item that it has no place in the Finder. An app that is copied with such a note no
+# longer matches its signature, so this clears them in the catalog of the volume (Apple's TN1150).
+perl -e '
+  open my $image, "+<:raw", $ARGV[0] or die "$ARGV[0]: $!";
+  sub part { my ($at, $length) = @_; seek $image, $at, 0; read($image, my $part, $length) == $length or die; $part }
+  my $volume = 64 * 512; # after the partition map
+  my $header = part($volume + 1024, 512);
+  my ($block, $start, $count) = unpack "x40 N x244 N2", $header;
+  $header =~ /^H\+/ && unpack("x284 N", $header) == $count or die "The catalog is not in one piece";
+  my $at = $volume + $start * $block;
+  my $catalog = part($at, $count * $block);
+  $catalog =~ s/\0{10}\xff{4}\0{18}/"\0" x 32/ge or die "No notes were found";
+  seek $image, $at, 0;
+  print $image $catalog;
+  close $image or die $!;
+' "$work/image.dmg"
+hdiutil convert -quiet -ov "$work/image.dmg" -format UDZO -o "$1/markcenter-macos-arm64.dmg"

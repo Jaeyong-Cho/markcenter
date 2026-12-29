@@ -230,11 +230,11 @@ impl Markcenter {
             filled(rows.track_scroll(scroll).size_full()).vertical_scrollbar(scroll)
         };
         let backlinks = match self.outline.backlinks.as_deref() {
-            None => note(tr("Looking for links…", "Link를 찾는 중…"), cx),
+            None => note(tr("Looking for links…", "링크를 찾는 중…"), cx),
             Some([]) => note(
                 tr(
                     "No other document links here.",
-                    "이 문서로 오는 Link가 없습니다.",
+                    "이 문서로 오는 링크가 없습니다.",
                 ),
                 cx,
             ),

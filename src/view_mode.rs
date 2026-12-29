@@ -488,6 +488,7 @@ impl Markcenter {
         update.changes = changes;
         update.then_read = then_read;
         update.task = Some(task);
+        cx.notify();
     }
 
     /// Goes on with the update of a content that was taken away for a while, which may have ended
@@ -656,10 +657,21 @@ impl Markcenter {
             tr("Edit", "편집"),
             tr("Side by side", "나란히 보기"),
         ];
+        // Of a long Document this takes a moment.
+        let rendering =
+            matches!(&self.content, Content::Document { update, .. } if update.then_read);
+        let rendering = rendering.then(|| {
+            div()
+                .mr_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr("Rendering…", "렌더링 중…"))
+        });
         Some(
             h_flex()
                 .mr_2()
                 .occlude()
+                .children(rendering)
                 .child(button("read", IconName::BookOpen, read, key, Mode::Read))
                 .child(button("edit", IconName::Pencil, edit, key, Mode::Edit))
                 .child(button(

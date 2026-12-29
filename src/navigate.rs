@@ -329,7 +329,7 @@ impl Markcenter {
                         return;
                     }
                     // It may be hidden there.
-                    Err(_) if vault.host().is_some() => {
+                    Err(_) if vault.is_elsewhere() => {
                         self.look_for(document, heading, window, cx);
                         return;
                     }
@@ -508,8 +508,7 @@ impl Markcenter {
         }));
     }
 
-    /// Has the Links to a name that no Document has look faint, and what the user looks for stand
-    /// out.
+    /// Has the Links to a Document that is not there look faint, and what the user looks for stand out.
     pub fn highlight(&self, cx: &mut Context<Self>) {
         let Content::Document {
             text, path, view, ..
@@ -523,10 +522,19 @@ impl Markcenter {
         let color = theme.background.blend(theme.muted_foreground.opacity(0.6));
         let documents = &self.navigation.documents;
         let listed = matches!(self.listing, Listing::Listed);
-        let missing = view
-            .links
-            .iter()
-            .filter(|link| listed && matches!(documents.lead(path, &link.to), Lead::Missing(_)));
+        let vault = self.opened_vault();
+        let leads_nowhere = |to| match documents.lead(path, to) {
+            Lead::Missing(_) => true,
+            // It may be there although it is not listed.
+            Lead::Document(place) => {
+                place.document != *path
+                    && !documents.lists(&place.document)
+                    && vault.is_some_and(|vault| vault.find(&place.document).is_err())
+            }
+            Lead::Other(_) => false,
+        };
+        let missing = view.links.iter();
+        let missing = missing.filter(|link| listed && leads_nowhere(&link.to));
         let highlights: Vec<_> = missing
             .filter_map(|link| {
                 let [start, end] =

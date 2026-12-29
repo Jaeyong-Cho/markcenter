@@ -31,6 +31,7 @@ const NAMED: usize = 10;
 /// Asks for the new path of a Document or folder, and then whether to change the Links to it.
 struct MoveForm {
     app: WeakEntity<Markcenter>,
+    vault: Vault,
     from: String,
     folder: bool,
     input: Entity<InputState>,
@@ -74,10 +75,10 @@ impl MoveForm {
             return;
         }
         window.focus(&self.focus, cx);
-        let from = self.from.clone();
+        let (vault, from) = (self.vault.clone(), self.from.clone());
         let planned = self
             .app
-            .update(cx, |app, cx| app.plan_move(from, to, cx))
+            .update(cx, |app, cx| app.plan_move(vault, from, to, cx))
             .unwrap_or_else(|_| Task::ready(Err(String::new())));
         cx.spawn_in(window, async move |form, cx| {
             let planned = planned.await;
@@ -102,9 +103,10 @@ impl MoveForm {
 
     fn carry_out(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
         self.step = Step::Moving;
+        let vault = self.vault.clone();
         let moved = self
             .app
-            .update(cx, |app, cx| app.carry_out(plan, window, cx))
+            .update(cx, |app, cx| app.carry_out(vault, plan, window, cx))
             .unwrap_or_else(|_| Task::ready(Err(String::new())));
         cx.spawn_in(window, async move |form, cx| {
             let moved = moved.await;
@@ -275,6 +277,9 @@ impl Markcenter {
         if !self.can_change_items(window, cx) {
             return;
         }
+        let Some(vault) = self.opened_vault().cloned() else {
+            return;
+        };
         let name = path.rfind('/').map_or(0, |slash| slash + 1);
         let end = path[name..].rfind('.').filter(|_| !folder);
         let end = end.map_or(path.len(), |dot| name + dot);
@@ -286,6 +291,7 @@ impl Markcenter {
         let app = cx.weak_entity();
         let form = cx.new(|cx| MoveForm {
             app,
+            vault,
             from: path,
             folder,
             input,
@@ -325,16 +331,18 @@ impl Markcenter {
         });
     }
 
-    /// Finds out what the move of the item at `from` to `to` changes. Else tells why it cannot move.
+    /// Finds out what the move of the item at `from` in the `vault` to `to` changes. Else tells why it
+    /// cannot move.
     fn plan_move(
         &mut self,
+        vault: Vault,
         from: String,
         to: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<Plan, String>> {
-        let Some(vault) = self.opened_vault().cloned() else {
-            return Task::ready(Err(String::new()));
-        };
+        if let Err(error) = self.check_open(&vault) {
+            return Task::ready(Err(error.to_string()));
+        }
         // The plan is made of the files and of what is kept.
         if !self.keep_all(cx) {
             return Task::ready(Err(not_kept()));
@@ -345,17 +353,18 @@ impl Markcenter {
         }))
     }
 
-    /// Carries out the `plan`, and has the window follow. Returns the Documents that were not
-    /// repaired, or why nothing was moved.
+    /// Carries out the `plan` in the `vault`, if that is still open, and has the window follow. Returns
+    /// the Documents that were not repaired, or why nothing was moved.
     fn carry_out(
         &mut self,
+        vault: Vault,
         mut plan: Plan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<NotRepaired>, String>> {
-        let Some(vault) = self.opened_vault().cloned() else {
-            return Task::ready(Err(String::new()));
-        };
+        if let Err(error) = self.check_open(&vault) {
+            return Task::ready(Err(error.to_string()));
+        }
         if !self.keep_all(cx) {
             return Task::ready(Err(not_kept()));
         }

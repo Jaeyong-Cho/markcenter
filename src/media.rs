@@ -91,7 +91,7 @@ pub fn image(vault: Option<&Vault>, document: &str, url: &SharedUri) -> ImageSou
     }
     let image: Resource = match (Target::of(document, url), vault) {
         (Target::Web(url), _) => SharedUri::from(url).into(),
-        (Target::InVault(path), Some(vault)) if vault.host().is_some() => {
+        (Target::InVault(path), Some(vault)) if vault.is_elsewhere() => {
             let copy = Copied {
                 vault: vault.clone(),
                 path,
@@ -245,8 +245,7 @@ impl HttpClient for Curl {
             #[cfg(windows)]
             {
                 use smol::process::windows::CommandExt as _;
-                // CREATE_NO_WINDOW: no console flashes up.
-                curl.creation_flags(0x0800_0000);
+                curl.creation_flags(markcenter::CREATE_NO_WINDOW);
             }
             let mut curl = curl.spawn()?;
             let mut body = Vec::new();
