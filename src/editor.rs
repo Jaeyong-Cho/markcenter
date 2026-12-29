@@ -1,5 +1,6 @@
-//! Editing the source of a Document, and the moments at which it is saved.
+//! Editing the source of a Document, keeping its Draft, and saving it when the user asks.
 
+use std::io;
 use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
@@ -27,10 +28,10 @@ use crate::open::{Content, notify};
 use crate::problem::problem;
 use crate::typing;
 
-/// How long the user stops typing before a save.
+/// How long after a change the Draft is kept on this computer. A crash loses no more than that.
 const PAUSE: Duration = Duration::from_secs(1);
 
-/// A Document that is open, or that was left and is not saved yet.
+/// A Document that is open, or that was left and whose Draft is not kept yet.
 pub struct OpenDocument {
     pub document: Arc<Document>,
     /// `None` until it is first edited.
@@ -39,9 +40,18 @@ pub struct OpenDocument {
     caret: usize,
     /// How often it was changed. Tells whether what was made of it is still up to date.
     pub changes: usize,
-    progress: Progress,
-    /// Why the last save failed. It stays until one succeeds.
-    problem: Option<Unsaved>,
+    /// The `changes` that are saved, or kept on this computer.
+    kept: usize,
+    /// Whether there are changes that are not in the file.
+    draft: bool,
+    /// Whether there ever were.
+    touched: bool,
+    /// Why the last save failed, or a Conflict found since. It stays until it is settled.
+    problem: Option<Why>,
+    /// Why the Draft is only in memory.
+    not_kept: Option<io::Error>,
+    /// Whether the user has yet to be told of a failure, should the Document be left.
+    failure_new: bool,
     /// Whether the file may hold something new.
     file_new: bool,
     /// Whether the tree lists it as deleted.
@@ -50,18 +60,11 @@ pub struct OpenDocument {
     replacing: bool,
     /// Looks for a Conflict. Replacing it stops it.
     looking: Task<()>,
-    /// Saves after a pause. Replacing it starts the pause anew.
-    pause: Task<()>,
+    /// Keeps the Draft time and again, until it is kept and the user stops typing. Replacing it
+    /// stops it.
+    keeping: Option<Task<()>>,
     /// Replacing it only drops the result: a save that began ends, and the next one waits for it.
-    saving: Task<()>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Progress {
-    /// Nothing was changed since the last save.
-    Rest,
-    Changed,
-    Saving,
+    saving: Option<Task<()>>,
 }
 
 impl OpenDocument {
@@ -72,35 +75,34 @@ impl OpenDocument {
             editor: None,
             caret: 0,
             changes: 0,
-            progress: if draft {
-                Progress::Changed
-            } else {
-                Progress::Rest
-            },
+            kept: 0,
+            draft,
+            touched: draft,
             problem: None,
+            not_kept: None,
+            failure_new: false,
             file_new: false,
             known_deleted: false,
             replacing: false,
             looking: Task::ready(()),
-            pause: Task::ready(()),
-            saving: Task::ready(()),
+            keeping: None,
+            saving: None,
         }
     }
 
     /// Whether there never was anything to save.
     pub fn untouched(&self) -> bool {
-        self.editor.is_none() && self.progress == Progress::Rest && self.problem.is_none()
+        self.editor.is_none() && !self.touched
     }
 
-    /// Whether the last save failed.
-    pub fn is_unsaved(&self) -> bool {
-        self.problem.is_some()
+    /// Whether there are changes that are not in the file.
+    pub fn has_draft(&self) -> bool {
+        self.draft
     }
 
-    /// Whether the last save came to an end, and all is in the file or kept as a Draft.
+    /// Whether no save is under way, and all is in the file or kept as a Draft.
     fn safe(&self) -> bool {
-        let kept = |problem: &Unsaved| problem.not_kept.is_none();
-        self.progress == Progress::Rest && self.problem.as_ref().is_none_or(kept)
+        self.saving.is_none() && self.kept == self.changes && self.not_kept.is_none()
     }
 
     /// Puts the caret at the `offset` of the Document's text.
@@ -151,8 +153,9 @@ impl OpenDocument {
         cx.subscribe(&editor, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) && !this.replacing {
                 this.changes += 1;
-                this.progress = Progress::Changed;
-                this.save_later(cx);
+                this.draft = true;
+                this.touched = true;
+                this.keep_after(PAUSE, cx);
                 cx.notify();
             }
         })
@@ -170,7 +173,7 @@ impl OpenDocument {
 
     /// Whether all changes are in the file.
     pub fn is_saved(&self) -> bool {
-        self.progress == Progress::Rest && self.problem.is_none()
+        !self.draft && self.saving.is_none() && self.problem.is_none()
     }
 
     /// Whether the input method is in the middle of a letter. Never on macOS, where every step of it
@@ -182,7 +185,7 @@ impl OpenDocument {
 
     /// What the file holds, in a Conflict.
     pub fn conflict(&self) -> Option<&Theirs> {
-        match &self.problem.as_ref()?.why {
+        match self.problem.as_ref()? {
             Why::Conflict(theirs) => Some(theirs),
             Why::Failed(_) => None,
         }
@@ -191,58 +194,122 @@ impl OpenDocument {
     /// Something happened to the file.
     pub fn file_changed(&mut self, cx: &mut Context<Self>) {
         self.file_new = true;
-        if self.progress == Progress::Changed || self.conflict().is_some() {
-            self.find_conflict(cx);
+        if self.draft {
+            self.find_conflict(None, cx);
         } else {
             cx.notify();
         }
     }
 
-    /// Finds out whether the Draft is in a Conflict now, or in one no more. Does not save it.
-    fn find_conflict(&mut self, cx: &mut Context<Self>) {
+    /// Finds out whether the Draft is in a Conflict now, or in one no more. Before, settles the one
+    /// with `mine` in favor of the Draft.
+    fn find_conflict(&mut self, mine: Option<Theirs>, cx: &mut Context<Self>) {
+        self.file_new = false;
         self.take_source(cx);
         let (document, changes) = (self.document.clone(), self.changes);
-        let found = cx.background_spawn(async move { document.find_conflict() });
+        let found = cx.background_spawn(async move {
+            if let Some(theirs) = &mine {
+                document.keep_mine(theirs);
+            }
+            // The tree shows a Document that is gone only when its Draft is kept. `keeping` tells
+            // when that fails.
+            let _ = document.keep();
+            (document.find_conflict(), document.has_draft())
+        });
         self.looking = cx.spawn(async move |this, cx| {
-            let found = found.await;
+            let (found, draft) = found.await;
             // Fails only once the Document is closed.
             let _ = this.update(cx, |this, cx| {
                 match found {
-                    Err(unsaved) => {
-                        this.problem = Some(unsaved);
-                        // Else what was typed meanwhile is still to be kept.
+                    // Undone meanwhile, and the file is another.
+                    Ok(Some(_)) if !this.draft => this.file_new = true,
+                    Ok(Some(theirs)) => this.problem = Some(Why::Conflict(theirs)),
+                    Ok(None) => {
+                        if this.conflict().is_some() {
+                            this.problem = None;
+                        }
                         if this.changes == changes {
-                            this.progress = Progress::Rest;
-                            this.pause = Task::ready(());
+                            this.draft = draft;
                         }
                     }
-                    Ok(()) if this.conflict().is_some() => {
-                        this.problem = None;
-                        this.progress = Progress::Changed;
-                        this.save_later(cx);
-                    }
-                    Ok(()) => {}
+                    // A save tells of it.
+                    Err(_) => {}
                 }
                 cx.notify();
             });
         });
     }
 
-    /// Saves once the user stops typing.
-    fn save_later(&mut self, cx: &mut Context<Self>) {
-        self.pause = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PAUSE).await;
-            // Fails only once the Document is closed.
-            let _ = this.update(cx, |this, cx| this.save(cx));
-        });
+    /// Keeps the Draft on this computer after the `pause`, and again until the user stops typing.
+    fn keep_after(&mut self, mut pause: Duration, cx: &mut Context<Self>) {
+        if self.keeping.is_some() && !pause.is_zero() {
+            return;
+        }
+        self.keeping = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(before) = this.read_with(cx, |this, _| this.changes) else {
+                    return;
+                };
+                cx.background_executor().timer(pause).await;
+                pause = PAUSE;
+                let kept = this.update(cx, |this, cx| {
+                    this.take_source(cx);
+                    let document = this.document.clone();
+                    let kept = cx.background_spawn(async move { document.keep() });
+                    (this.changes, kept)
+                });
+                // Each fails only once the Document is closed.
+                let Ok((changes, kept)) = kept else {
+                    return;
+                };
+                let kept = kept.await;
+                let ended = this.update(cx, |this, cx| {
+                    this.end_keep(kept, changes, cx);
+                    let ended = this.changes == before && this.not_kept.is_none();
+                    if ended && let Some(this_task) = this.keeping.take() {
+                        // Not dropped: this runs in it.
+                        this_task.detach();
+                    }
+                    cx.notify();
+                    ended
+                });
+                if ended.unwrap_or(true) {
+                    return;
+                }
+            }
+        }));
     }
 
-    /// Whether to look at the file now. Asked once for each change.
+    /// The Document was kept as it was after the `changes`, with whether that made a Draft.
+    fn end_keep(&mut self, kept: io::Result<bool>, changes: usize, cx: &mut Context<Self>) {
+        match kept {
+            Ok(draft) => {
+                self.not_kept = None;
+                self.kept = changes;
+                if self.changes == changes && self.draft != draft {
+                    self.draft = draft;
+                    // Undoing the changes ends a Conflict too, and the file is still another.
+                    self.problem = None;
+                    self.file_new = true;
+                }
+            }
+            Err(error) => {
+                self.failure_new |= self.not_kept.is_none();
+                self.not_kept = Some(error);
+            }
+        }
+        if self.draft && self.file_new {
+            self.find_conflict(None, cx);
+        }
+    }
+
+    /// Whether to look at the file now. Asked once for each change. Not while the user types, who
+    /// may only pass by the text of the file.
     pub fn is_file_new(&mut self) -> bool {
-        self.is_saved() && mem::take(&mut self.file_new)
+        self.is_saved() && self.keeping.is_none() && mem::take(&mut self.file_new)
     }
 
-    /// Leaves the file for after the next save.
+    /// Leaves the file for later.
     pub fn look_later(&mut self) {
         self.file_new = true;
     }
@@ -304,70 +371,104 @@ impl OpenDocument {
     /// Lets go of the Draft.
     pub fn forget(&mut self) {
         self.editor = None;
+        self.touched = false;
         self.settle_as_saved();
     }
 
     fn settle_as_saved(&mut self) {
-        self.progress = Progress::Rest;
+        self.draft = false;
         self.problem = None;
+        self.not_kept = None;
+        self.kept = self.changes;
         self.looking = Task::ready(());
-        self.pause = Task::ready(());
-        self.saving = Task::ready(());
+        self.keeping = None;
+        self.saving = None;
     }
 
-    /// Settles a Conflict with what is in the editor.
+    /// Settles a Conflict with what is in the editor, for the next save.
     pub fn keep_mine(&mut self, cx: &mut Context<Self>) {
         if let Some(theirs) = self.conflict().cloned() {
-            self.save_by(move |document| document.keep_mine(&theirs), cx);
+            self.find_conflict(Some(theirs), cx);
         }
     }
 
-    /// Saves in the background.
+    /// Saves in the background. Only for when the user asks: nothing else writes to the file.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        if !self.untouched() {
-            self.save_by(Document::save, cx);
-        }
-    }
-
-    fn save_by(
-        &mut self,
-        save: impl FnOnce(&Document) -> Result<(), Unsaved> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        self.take_source(cx);
-        // The save finds a Conflict itself.
-        self.looking = Task::ready(());
-        self.pause = Task::ready(());
-        self.progress = Progress::Saving;
-        let document = self.document.clone();
-        let saved = cx.background_spawn(async move { save(&document) });
-        self.saving = cx.spawn(async move |this, cx| {
-            let saved = saved.await;
-            // Fails only once the Document is closed.
-            let _ = this.update(cx, |this, cx| {
-                this.problem = saved.err();
-                // Undoing the changes ends a Conflict too, and the file is still another.
-                this.file_new |= this.conflict().is_some();
-                // Unless it was changed meanwhile.
-                if this.progress == Progress::Saving {
-                    this.progress = Progress::Rest;
-                }
-                cx.notify();
-            });
-        });
-        cx.notify();
-    }
-
-    /// Saves before it returns, for when the app quits or the file goes.
-    pub fn save_now(&mut self, cx: &App) {
         if self.untouched() {
             return;
         }
         self.take_source(cx);
-        self.pause = Task::ready(());
-        self.saving = Task::ready(());
-        self.problem = self.document.save().err();
-        self.progress = Progress::Rest;
+        // The save finds a Conflict itself.
+        self.looking = Task::ready(());
+        let (document, changes) = (self.document.clone(), self.changes);
+        let saved = cx.background_spawn(async move { document.save() });
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            let saved = saved.await;
+            // Fails only once the Document is closed.
+            let _ = this.update(cx, |this, cx| {
+                this.end_save(saved, changes);
+                if let Some(this_task) = this.saving.take() {
+                    // Not dropped: this runs in it.
+                    this_task.detach();
+                }
+                if !this.safe() || this.changes != changes {
+                    this.keep_after(PAUSE, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The Document was saved as it was after the `changes`.
+    fn end_save(&mut self, saved: Result<(), Unsaved>, changes: usize) {
+        self.problem = None;
+        self.not_kept = None;
+        match saved {
+            Ok(()) => {
+                // Unless it was changed meanwhile.
+                self.draft &= self.changes != changes;
+                // That there is nothing to save ends a Conflict too, and the file is still another.
+                self.file_new = true;
+            }
+            Err(unsaved) => {
+                self.problem = Some(unsaved.why);
+                self.not_kept = unsaved.not_kept;
+                self.failure_new = true;
+            }
+        }
+        if self.not_kept.is_none() {
+            self.kept = self.kept.max(changes);
+        }
+    }
+
+    /// Ends the save that is under way, and keeps the Draft, before it returns: for when the app
+    /// quits or the file goes.
+    pub fn keep_now(&mut self, cx: &mut Context<Self>) {
+        if self.untouched() {
+            return;
+        }
+        // Before the source is taken, which the user did not ask to save.
+        if self.saving.take().is_some() {
+            let saved = self.document.save();
+            self.end_save(saved, self.changes);
+            self.draft = true;
+        }
+        self.take_source(cx);
+        let kept = self.document.keep();
+        self.end_keep(kept, self.changes, cx);
+        cx.notify();
+    }
+
+    /// Stops to keep the Draft, whose Document is being deleted.
+    pub fn stop_keeping(&mut self) {
+        self.keeping = None;
+        self.looking = Task::ready(());
+    }
+
+    /// Keeps the Draft at once, and goes on with it.
+    pub fn keep(&mut self, cx: &mut Context<Self>) {
+        self.keep_after(Duration::ZERO, cx);
     }
 }
 
@@ -379,73 +480,82 @@ impl Markcenter {
         }
     }
 
-    /// Shows the `content` in place of the Document that is open, which is saved.
+    /// Shows the `content` in place of the Document that is open, whose Draft is kept.
     pub fn set_content(&mut self, content: Content, cx: &mut Context<Self>) {
         let left = self.open_editor().cloned();
         self.content = content;
         if let Some(left) = left
             && self.open_editor() != Some(&left)
-            && !left.read(cx).untouched()
+            && !left.read(cx).safe()
         {
-            left.update(cx, |left, cx| left.save(cx));
+            left.update(cx, |left, cx| {
+                left.failure_new = false;
+                left.keep(cx);
+            });
             self.left.push(left);
         }
         cx.notify();
     }
 
-    /// Lets go of a Document that was left, once it is saved or kept as a Draft. Says so when it
-    /// was not saved.
+    /// Lets go of a Document that was left, once it is saved or kept as a Draft. Says so when that
+    /// fails.
     pub fn document_changed(&mut self, document: &Entity<OpenDocument>, cx: &mut Context<Self>) {
         cx.notify();
         self.follow_file(document, cx);
         self.follow_changes(cx);
-        let state = document.read(cx);
-        if !self.left.contains(document) || state.progress != Progress::Rest {
+        self.mark_draft(document, cx);
+        if !self.left.contains(document) {
             return;
         }
-        let safe = state.safe();
-        if let Some(unsaved) = &state.problem {
-            let message = format!("{}: {}", state.document.path(), cause(unsaved));
+        if document.update(cx, |document, _| mem::take(&mut document.failure_new)) {
+            let state = document.read(cx);
+            let (title, cause) = match (&state.problem, &state.not_kept) {
+                (Some(why), not_kept) => (not_saved(), cause(why, not_kept.as_ref())),
+                (None, Some(error)) => (not_kept_title(), error.to_string()),
+                (None, None) => return,
+            };
+            let message = format!("{}: {cause}", state.document.path());
             let window = self.window;
             cx.defer(move |cx| {
                 // Fails only once the window is gone.
                 let _ = window.update(cx, |_, window, cx| {
-                    notify(not_saved(), message, window, cx);
+                    notify(title, message, window, cx);
                 });
             });
         }
-        if safe {
+        if document.read(cx).safe() {
             self.left.retain(|left| left != document);
         }
     }
 
+    /// Saves the open Document, as the user asks for.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(document) = self.open_editor().cloned() {
             document.update(cx, |document, cx| document.save(cx));
         }
     }
 
-    /// Saves everything before it returns. Whether all is in the files or kept as Drafts.
-    pub fn save_all(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Keeps every Draft before it returns. Whether all is in the files or kept.
+    pub fn keep_all(&mut self, cx: &mut Context<Self>) -> bool {
         let open = self.open_editor().cloned();
         let documents: Vec<_> = self.left.iter().cloned().chain(open).collect();
         for document in &documents {
-            document.update(cx, |document, cx| document.save_now(cx));
+            document.update(cx, |document, cx| document.keep_now(cx));
         }
         self.left.retain(|left| !left.read(cx).safe());
         cx.notify();
         documents.iter().all(|document| document.read(cx).safe())
     }
 
-    /// Saves everything, then has the app `quit`. When that would lose a Draft, asks before.
-    pub fn save_and_quit(
+    /// Keeps every Draft, then has the app `quit`. When that would lose one, asks before.
+    pub fn keep_and_quit(
         &mut self,
         quit: impl Fn(&mut App) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.save_all(cx) {
-            // Once this is no longer borrowed, since quitting saves again.
+        if self.keep_all(cx) {
+            // Once this is no longer borrowed, since quitting keeps them again.
             cx.defer(quit);
             return;
         }
@@ -457,10 +567,10 @@ impl Markcenter {
                 .confirm()
                 .title(tr("Quit and lose changes?", "종료하고 변경을 버릴까요?"))
                 .description(tr(
-                    "Some changes can be neither saved nor kept on this computer. They are lost \
-                     when the app quits.",
-                    "저장할 수도, 이 컴퓨터에 보관할 수도 없는 변경이 있습니다. 앱을 종료하면 \
-                     사라집니다.",
+                    "Some unsaved changes cannot be kept on this computer. They are lost when the \
+                     app quits.",
+                    "저장하지 않은 변경 중에 이 컴퓨터에 보관할 수 없는 것이 있습니다. 앱을 \
+                     종료하면 사라집니다.",
                 ))
                 .ok_text(tr("Quit", "종료"))
                 .ok_variant(ButtonVariant::Danger)
@@ -502,60 +612,82 @@ impl Markcenter {
         )
     }
 
-    /// How far the saving of the open Document is.
+    /// Whether the open Document has changes that are not saved.
     pub fn save_status(&self, cx: &Context<Self>) -> Option<Div> {
         let document = self.open_editor()?.read(cx);
         if self.mode() == Mode::Read && document.untouched() {
             return None;
         }
-        let muted = cx.theme().muted_foreground;
-        let (text, color) = match (&document.problem, document.progress) {
-            (Some(_), _) if document.conflict().is_some() => {
-                (tr("Conflict", "충돌"), cx.theme().danger)
-            }
-            (Some(_), _) => (tr("Not saved", "저장 안 됨"), cx.theme().danger),
-            (None, Progress::Rest) => (tr("Saved", "저장됨"), muted),
-            (None, Progress::Changed) => (tr("Edited", "수정됨"), muted),
-            (None, Progress::Saving) => (tr("Saving…", "저장 중…"), muted),
+        let theme = cx.theme();
+        let (text, color) = if document.saving.is_some() {
+            (tr("Saving…", "저장 중…"), theme.muted_foreground)
+        } else if document.conflict().is_some() {
+            (tr("Conflict", "충돌"), theme.danger)
+        } else if document.problem.is_some() {
+            (tr("Save failed", "저장 실패"), theme.danger)
+        } else if document.draft {
+            (
+                tr("Unsaved changes", "저장하지 않은 변경"),
+                theme.foreground,
+            )
+        } else {
+            (tr("Saved", "저장됨"), theme.muted_foreground)
         };
         Some(div().mr_2().text_xs().text_color(color).child(text))
     }
 
-    /// Why the open Document is not saved.
+    /// Why the open Document is not saved, or its Draft not kept.
     pub fn save_problem(&self, cx: &Context<Self>) -> Option<Div> {
-        let unsaved = self.open_editor()?.read(cx).problem.as_ref()?;
-        if let Some(conflict) = self.conflict_problem(unsaved, cx) {
-            return Some(conflict);
+        let document = self.open_editor()?.read(cx);
+        let not_kept = document.not_kept.as_ref();
+        if let Some(theirs) = document.conflict() {
+            return Some(self.conflict_problem(theirs, not_kept, cx));
         }
         let key = if cfg!(target_os = "macos") {
             "⌘S"
         } else {
             "Ctrl+S"
         };
-        let now = if unsaved.not_kept.is_none() {
-            tr(
-                format!(
-                    "Your changes are kept on this computer, also after a restart. Press {key} to \
-                     try again."
+        let (title, now, cause) = match (&document.problem, not_kept) {
+            (None, None) => return None,
+            (None, Some(error)) => (
+                not_kept_title(),
+                tr(
+                    format!("Press {key} to save them, or leave the app open."),
+                    format!("{key}를 눌러 저장하거나, 앱을 끄지 마세요."),
                 ),
-                format!(
-                    "변경은 이 컴퓨터에 보관되어 앱을 다시 켜도 남아 있습니다. 다시 저장하려면 \
-                     {key}를 누르세요."
+                error.to_string(),
+            ),
+            (Some(why), None) => (
+                not_saved(),
+                tr(
+                    format!(
+                        "Your changes are kept on this computer, also after a restart. Press \
+                         {key} to try again."
+                    ),
+                    format!(
+                        "변경은 이 컴퓨터에 보관되어 앱을 다시 켜도 남아 있습니다. 다시 \
+                         저장하려면 {key}를 누르세요."
+                    ),
                 ),
-            )
-        } else {
-            tr(
-                format!(
-                    "Your changes could not be kept on this computer either. Leave the app open, \
-                     and press {key} to try again."
+                cause(why, None),
+            ),
+            (Some(why), not_kept) => (
+                not_saved(),
+                tr(
+                    format!(
+                        "Your changes could not be kept on this computer either. Leave the app \
+                         open, and press {key} to try again."
+                    ),
+                    format!(
+                        "변경을 이 컴퓨터에 보관하지도 못했습니다. 앱을 끄지 말고 {key}를 눌러 \
+                         다시 저장하세요."
+                    ),
                 ),
-                format!(
-                    "변경을 이 컴퓨터에 보관하지도 못했습니다. 앱을 끄지 말고 {key}를 눌러 다시 \
-                     저장하세요."
-                ),
-            )
+                cause(why, not_kept),
+            ),
         };
-        Some(problem(not_saved(), now, cause(unsaved), cx))
+        Some(problem(title, now, cause, cx))
     }
 }
 
@@ -563,8 +695,15 @@ fn not_saved() -> &'static str {
     tr("The document was not saved.", "문서를 저장하지 못했습니다.")
 }
 
-fn cause(unsaved: &Unsaved) -> String {
-    let why = match &unsaved.why {
+fn not_kept_title() -> &'static str {
+    tr(
+        "Unsaved changes could not be kept on this computer.",
+        "저장하지 않은 변경을 이 컴퓨터에 보관하지 못했습니다.",
+    )
+}
+
+fn cause(why: &Why, not_kept: Option<&io::Error>) -> String {
+    let why = match why {
         Why::Conflict(_) => tr(
             "The file was changed or deleted outside the app, so it was left as it is.",
             "파일이 앱 밖에서 바뀌거나 지워져 그대로 두었습니다.",
@@ -572,7 +711,7 @@ fn cause(unsaved: &Unsaved) -> String {
         .to_owned(),
         Why::Failed(error) => error.to_string(),
     };
-    match &unsaved.not_kept {
+    match not_kept {
         Some(error) => format!("{why} / {error}"),
         None => why,
     }

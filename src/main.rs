@@ -112,7 +112,7 @@ impl Markcenter {
         cx.on_app_quit(|this, cx| {
             this.save_layout();
             // Here and not in the future, which gets only a fraction of a second.
-            this.save_all(cx);
+            this.keep_all(cx);
             std::future::ready(())
         })
         .detach();
@@ -122,8 +122,6 @@ impl Markcenter {
                 this.reload_vaults(cx);
                 this.outside.check();
                 this.update_check = update_button::check(cx);
-            } else {
-                this.save(cx);
             }
         })
         .detach();
@@ -299,7 +297,7 @@ fn layout_file() -> Option<PathBuf> {
     )
 }
 
-/// Where the app keeps the Drafts that it could not save.
+/// Where the app keeps the Drafts.
 fn drafts() -> Drafts {
     let folder = dirs::data_local_dir().unwrap_or_default();
     Drafts::new(folder.join("markcenter").join("drafts"))
@@ -536,12 +534,12 @@ fn main() {
                     });
                 });
                 on_key::<Quit>(&app, window, cx, |app, window, cx| {
-                    app.update(cx, |app, cx| app.save_and_quit(|cx| cx.quit(), window, cx));
+                    app.update(cx, |app, cx| app.keep_and_quit(|cx| cx.quit(), window, cx));
                 });
                 window.on_window_should_close(cx, {
                     let app = app.clone();
                     move |window, cx| {
-                        app.update(cx, |app, cx| app.save_and_quit(|cx| cx.quit(), window, cx));
+                        app.update(cx, |app, cx| app.keep_and_quit(|cx| cx.quit(), window, cx));
                         // Quitting closes it.
                         false
                     }

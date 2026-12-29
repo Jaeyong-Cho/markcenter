@@ -234,7 +234,8 @@ impl Markcenter {
                         });
                         this.left.retain(|left| *left != document);
                         if draft {
-                            document.update(cx, |document, cx| document.save(cx));
+                            // Whatever became of the file since.
+                            document.update(cx, |document, cx| document.file_changed(cx));
                         }
                         Content::Document {
                             text,
@@ -303,6 +304,8 @@ impl Markcenter {
 
     /// Takes the open Vault off the list. Its files stay. Asks before when Drafts of it are kept.
     pub fn ask_to_remove_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What was just typed is kept only after a pause.
+        self.keep_all(cx);
         let Some(vault) = self.opened_vault() else {
             return;
         };
