@@ -189,3 +189,7 @@ target/release/markcenter
 `cargo test --release --locked` runs the tests. Some of them need [Taskwarrior](https://taskwarrior.org), where this project keeps its tickets. On a Mac, `scripts/bundle-macos.sh target` then makes the app bundle and the dmg.
 
 The words used here are defined in [GLOSSARY.md](GLOSSARY.md), and the main decisions are in [docs/adr](docs/adr).
+
+## License
+
+[MIT](LICENSE)
