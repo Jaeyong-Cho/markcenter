@@ -124,7 +124,7 @@ impl Vault {
         }
     }
 
-    /// The Vault in a folder of another Machine. It cannot be changed yet.
+    /// The Vault in a folder of another Machine. Only its Documents can be saved for now.
     pub fn remote(place: Place) -> Self {
         Self {
             machine: Machine::Other(Arc::new(Remote::new(place))),
@@ -159,6 +159,22 @@ impl Vault {
         match &self.machine {
             Machine::This(_) => None,
             Machine::Other(remote) => Some(remote.host()),
+        }
+    }
+
+    /// Whether the Vault could be reached when it was last tried.
+    pub fn is_connected(&self) -> bool {
+        match &self.machine {
+            Machine::This(_) => true,
+            Machine::Other(remote) => remote.is_connected(),
+        }
+    }
+
+    /// Whether the other Machine was reached again since this was last asked, or for the first time.
+    pub(crate) fn take_reconnected(&self) -> bool {
+        match &self.machine {
+            Machine::This(_) => false,
+            Machine::Other(remote) => remote.take_reconnected(),
         }
     }
 
@@ -200,8 +216,8 @@ impl Vault {
             Machine::Other(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 tr(
-                    "A vault on another machine can only be read for now.",
-                    "다른 컴퓨터의 Vault는 아직 읽기만 할 수 있습니다.",
+                    "On another machine, documents can only be read and saved for now.",
+                    "다른 컴퓨터에서는 아직 문서를 읽고 저장하는 것만 할 수 있습니다.",
                 ),
             )),
         }
@@ -293,9 +309,16 @@ impl Vault {
     }
 
     /// Saves `text` as the Document, but only while that still holds `base`, its text as last read.
-    /// The file is replaced at once, so that it is never half written.
+    /// The file is replaced at once, so that it is never half written. When the connection to another
+    /// Machine is lost meanwhile, the error is a `Problem`, and it may be saved or not.
     pub fn save(&self, document: &str, base: &str, text: &str) -> Result<(), SaveError> {
-        let folder = self.folder()?;
+        let folder = match &self.machine {
+            Machine::This(folder) => folder,
+            Machine::Other(remote) => {
+                refuse_nul(base).and_then(|()| refuse_nul(text))?;
+                return remote.replace(document, base, text);
+            }
+        };
         // Where a symlink leads to, so that it stays one.
         let file = match folder.join(document).canonicalize() {
             Err(error) if error.kind() == io::ErrorKind::NotFound && folder.is_dir() => {
@@ -327,7 +350,13 @@ impl Vault {
     /// Writes `text` as a Document that was deleted outside the app, with the folders it was in.
     /// `Changed` when there is one again.
     pub fn restore(&self, document: &str, text: &str) -> Result<(), SaveError> {
-        let folder = self.folder()?;
+        let folder = match &self.machine {
+            Machine::This(folder) => folder,
+            Machine::Other(remote) => {
+                refuse_nul(text)?;
+                return remote.restore(document, text);
+            }
+        };
         // Else it would create the folder of a Vault that is gone.
         fs::read_dir(folder)?;
         let file = folder.join(document);
@@ -470,6 +499,20 @@ impl Vault {
             }
         }
     }
+}
+
+/// No shell takes such a character.
+fn refuse_nul(text: &str) -> io::Result<()> {
+    if text.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr(
+                "A document with a NUL character cannot be saved on another machine.",
+                "NUL 문자가 든 문서는 다른 컴퓨터에 저장할 수 없습니다.",
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Creates the folders of `path` that are missing, and adds them to `created`. One by one, so that the

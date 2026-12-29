@@ -24,6 +24,26 @@ pub struct Draft {
     /// The text of the Document that it was made from.
     pub base: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Pending::is_nothing")]
+    pub pending: Pending,
+}
+
+/// What is not settled between a Draft and its file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// The text that the user asked to save, which waits for a connection. The Draft may have
+    /// changed since.
+    pub asked: Option<String>,
+    /// What saves sent whose connection was lost. The file may hold one of them.
+    pub sent: Vec<String>,
+    /// Whether the user keeps the Draft although the file was deleted.
+    pub deleted: bool,
+}
+
+impl Pending {
+    fn is_nothing(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Drafts {
@@ -43,6 +63,19 @@ impl Drafts {
 
     /// The paths of the Documents in the `vault` that have one.
     pub fn documents(&self, vault: &str) -> io::Result<Vec<String>> {
+        self.documents_where(vault, |_| true)
+    }
+
+    /// The paths of the Documents in the `vault` with a save that waits for a connection.
+    pub fn waiting(&self, vault: &str) -> io::Result<Vec<String>> {
+        self.documents_where(vault, |draft| draft.pending.asked.is_some())
+    }
+
+    fn documents_where(
+        &self,
+        vault: &str,
+        is_sought: impl Fn(&Draft) -> bool,
+    ) -> io::Result<Vec<String>> {
         let files = match fs::read_dir(&self.folder) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             files => files?,
@@ -59,6 +92,7 @@ impl Drafts {
             let draft = draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok());
             if let Some(draft) = draft
                 && draft.vault == vault
+                && is_sought(&draft)
             {
                 documents.push(draft.document);
             }
