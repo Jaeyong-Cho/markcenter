@@ -19,11 +19,12 @@ use gpui_kit::*;
 use markcenter::document;
 use markcenter::language::tr;
 use markcenter::layout::Mode;
-use markcenter::vault::{BadName, CreateError, document_path, is_within};
+use markcenter::remote::{Problem, ProblemKind};
+use markcenter::vault::{BadName, CreateError, Vault, document_path, is_within};
 
 use crate::editor::OpenDocument;
 use crate::open::{Content, notify};
-use crate::{Markcenter, drafts, media};
+use crate::{Markcenter, drafts};
 
 /// What to create.
 #[derive(Clone, Copy, PartialEq)]
@@ -72,15 +73,6 @@ pub fn menu(
     window: &Window,
     cx: &App,
 ) -> PopupMenu {
-    if app.read(cx).is_elsewhere() {
-        return menu.item(
-            PopupMenuItem::new(tr(
-                "On another machine, items cannot be changed yet",
-                "다른 컴퓨터의 항목은 아직 바꿀 수 없습니다",
-            ))
-            .disabled(true),
-        );
-    }
     let (path, folder) = (item.item().id.to_string(), item.is_folder());
     let parent = if folder {
         path.clone()
@@ -108,12 +100,16 @@ pub fn menu(
     )
     .separator()
     .item(
-        PopupMenuItem::new(tr("Move to the trash", "휴지통으로 이동"))
-            .icon(IconName::Trash)
-            .danger()
-            .on_click(window.listener_for(app, move |app, _, window, cx| {
-                app.ask_to_delete(path.clone(), folder, window, cx);
-            })),
+        PopupMenuItem::new(if app.read(cx).is_elsewhere() {
+            tr("Delete for good…", "완전히 지우기…")
+        } else {
+            tr("Move to the trash", "휴지통으로 이동")
+        })
+        .icon(IconName::Trash)
+        .danger()
+        .on_click(window.listener_for(app, move |app, _, window, cx| {
+            app.ask_to_delete(path.clone(), folder, window, cx);
+        })),
     )
 }
 
@@ -180,7 +176,37 @@ impl Render for NameForm {
 }
 
 impl Markcenter {
+    /// Whether something in the open Vault can be created, moved or deleted now. Else says why not.
+    pub fn can_change_items(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let why = if self.is_finishing() {
+            tr(
+                "An earlier move is still being finished. Try again in a moment.",
+                "이전에 옮긴 것을 마무리하는 중입니다. 잠시 뒤에 다시 시도하세요.",
+            )
+            .to_owned()
+        } else if let Some(problem) = &self.outside.problem {
+            problem.to_string()
+        } else if self.opened_vault().is_some_and(Vault::is_connected) {
+            return true;
+        } else {
+            tr(
+                "The vault is not connected yet.",
+                "Vault가 아직 연결되지 않았습니다.",
+            )
+            .to_owned()
+        };
+        let title = tr(
+            "Nothing can be created, moved or deleted now.",
+            "지금은 만들거나 옮기거나 지울 수 없습니다.",
+        );
+        notify(title, why, window, cx);
+        false
+    }
+
     fn ask_name(&mut self, new: New, parent: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_change_items(window, cx) {
+            return;
+        }
         let place = if parent.is_empty() {
             tr("At the top of the vault", "Vault 맨 위").to_owned()
         } else {
@@ -222,12 +248,7 @@ impl Markcenter {
 
     /// Offers to create the Document at `path`, where a Link leads.
     pub fn offer_document(&self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_elsewhere() {
-            let nothing = tr(
-                format!("This link leads to no document yet: “{path}”"),
-                format!("이 링크가 가리키는 문서가 아직 없습니다: “{path}”"),
-            );
-            media::not_opened(&io::Error::other(nothing), window, cx);
+        if !self.can_change_items(window, cx) {
             return;
         }
         let app = cx.entity();
@@ -279,13 +300,12 @@ impl Markcenter {
         let Some(vault) = self.opened_vault().cloned() else {
             return Task::ready(Ok(()));
         };
-        let created = cx.background_spawn({
+        // Another Machine can take long.
+        let created = smol::unblock({
             let vault = vault.clone();
-            async move {
-                match new {
-                    New::Document => vault.create_document(&path),
-                    New::Folder => vault.create_folder(&path),
-                }
+            move || match new {
+                New::Document => vault.create_document(&path),
+                New::Folder => vault.create_folder(&path),
             }
         });
         cx.spawn(async move |app, cx| {
@@ -301,6 +321,8 @@ impl Markcenter {
                     app.open_document(path.clone(), cx);
                 }
                 app.refresh(Some(path), cx);
+                // The system does not tell of it on another Machine.
+                app.outside.check();
             });
             Ok(())
         })
@@ -330,7 +352,7 @@ impl Markcenter {
     }
 
     /// Moves the Document or folder at `path` to the trash. Asks before when that loses a Draft, or
-    /// takes along what the tree does not show.
+    /// takes along what the tree does not show, and always on another Machine, which has no trash.
     fn ask_to_delete(
         &mut self,
         path: String,
@@ -338,6 +360,9 @@ impl Markcenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_change_items(window, cx) {
+            return;
+        }
         let Some(vault) = self.opened_vault().cloned() else {
             return;
         };
@@ -350,18 +375,42 @@ impl Markcenter {
             }
         }
         cx.notify();
-        match drafts().within(&vault.id(), &path) {
-            Ok(kept) => unsaved.extend(kept),
+        let kept = drafts().within(&vault.id(), &path);
+        let waiting = kept.and_then(|kept| {
+            unsaved.extend(kept);
+            drafts().waiting(&vault.id())
+        });
+        let mut waiting = match waiting {
+            Ok(waiting) => waiting,
             Err(error) => {
-                notify(not_deleted(), &error, window, cx);
+                notify(self.not_deleted(), &error, window, cx);
                 return;
             }
-        }
-        if unsaved.is_empty() && !folder {
+        };
+        waiting.retain(|document| is_within(document, &path));
+        if unsaved.is_empty() && !folder && vault.host().is_none() {
             self.delete(path, window, cx);
             return;
         }
-        let mut description = if folder {
+        let mut description = if let Some(host) = vault.host() {
+            let what = if folder {
+                tr(
+                    format!("“{path}” and all that is in it, also files not shown here,"),
+                    format!("“{path}”와 여기에 보이지 않는 파일까지 그 안의 모든 것을"),
+                )
+            } else {
+                tr(format!("“{path}”"), format!("“{path}”를"))
+            };
+            tr(
+                format!(
+                    "This deletes {what} from {host}. There is no trash on another machine: it \
+                     cannot be brought back."
+                ),
+                format!(
+                    "{what} {host}에서 지웁니다. 다른 컴퓨터에는 휴지통이 없어 되돌릴 수 없습니다."
+                ),
+            )
+        } else if folder {
             tr(
                 format!("“{path}” is moved with all that is in it, also files not shown here."),
                 format!("“{path}”를 여기에 보이지 않는 파일까지 모두 함께 옮깁니다."),
@@ -378,6 +427,17 @@ impl Markcenter {
                 format!(" Unsaved changes are lost: {documents}"),
                 format!(" 저장하지 않은 변경은 사라집니다: {documents}"),
             );
+        }
+        if !waiting.is_empty() {
+            let documents = waiting.join(", ");
+            description += &tr(
+                format!(" Saves that still wait are dropped: {documents}"),
+                format!(" 아직 기다리는 저장은 취소됩니다: {documents}"),
+            );
+        }
+        if vault.host().is_some() {
+            self.ask_to_delete_for_good(path, description, window, cx);
+            return;
         }
         let app = cx.entity();
         window.close_all_dialogs(cx);
@@ -397,6 +457,51 @@ impl Markcenter {
         });
     }
 
+    /// Asks to delete the item at `path` with nothing to bring it back. Only the button does it, never
+    /// the Enter key by itself.
+    fn ask_to_delete_for_good(
+        &self,
+        path: String,
+        description: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app = cx.entity();
+        window.close_all_dialogs(cx);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (app, path) = (app.clone(), path.clone());
+            // The first one has the focus.
+            let cancel = Button::new("cancel")
+                .label(tr("Cancel", "취소"))
+                .on_click(|_, window, cx| window.close_dialog(cx));
+            let delete = Button::new("delete")
+                .danger()
+                .label(tr("Delete for good", "완전히 지우기"))
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    app.update(cx, |app, cx| app.delete(path.clone(), window, cx));
+                });
+            dialog
+                .confirm()
+                .title(tr("Delete for good?", "완전히 지울까요?"))
+                .description(description.clone())
+                .footer(h_flex().justify_end().gap_2().child(cancel).child(delete))
+                // What the Enter key does when no button has the focus.
+                .on_ok(|_, _, _| false)
+        });
+    }
+
+    fn not_deleted(&self) -> &'static str {
+        if self.is_elsewhere() {
+            tr("It was not deleted.", "지우지 못했습니다.")
+        } else {
+            tr(
+                "Nothing was moved to the trash.",
+                "휴지통으로 옮기지 못했습니다.",
+            )
+        }
+    }
+
     fn delete(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
         let Some(vault) = self.opened_vault().cloned() else {
             return;
@@ -404,9 +509,10 @@ impl Markcenter {
         let taken = self.take_within(&path, cx);
         let edited = taken.edited.iter();
         let edited: Vec<_> = edited.map(|open| open.read(cx).document.clone()).collect();
-        let deleted = cx.background_spawn({
+        // Another Machine can take long.
+        let deleted = smol::unblock({
             let (vault, path) = (vault.clone(), path.clone());
-            async move {
+            move || {
                 document::delete(&vault, &path, &drafts())?;
                 for document in edited {
                     // It may have been kept again meanwhile.
@@ -427,11 +533,12 @@ impl Markcenter {
                     Ok(()) => {}
                     Err(error) => {
                         app.put_back(taken, cx);
-                        notify(not_deleted(), &error, window, cx);
+                        notify(app.not_deleted(), explain(&error), window, cx);
                     }
                 }
                 if still_open {
                     app.refresh(None, cx);
+                    app.outside.check();
                 }
             });
         })
@@ -514,10 +621,15 @@ struct Taken {
     opened: Option<String>,
 }
 
-fn not_deleted() -> &'static str {
+/// What the `error` says. When the connection was lost, the change may have been made all the same.
+pub fn explain(error: &io::Error) -> String {
+    let problem = Problem::of(error).map(|problem| problem.kind);
+    if !matches!(problem, Some(ProblemKind::Lost | ProblemKind::Silent)) {
+        return error.to_string();
+    }
     tr(
-        "Nothing was moved to the trash.",
-        "휴지통으로 옮기지 못했습니다.",
+        format!("{error} The change may have been made. You see it once connected again."),
+        format!("{error} 이미 바뀌었을 수도 있습니다. 다시 연결되면 보입니다."),
     )
 }
 
@@ -556,7 +668,7 @@ pub fn why_not_created(error: &CreateError) -> String {
             "A folder cannot be moved into itself.",
             "폴더를 그 폴더 안으로 옮길 수 없습니다.",
         ),
-        CreateError::Failed(error) => return error.to_string(),
+        CreateError::Failed(error) => return explain(error),
     };
     why.into()
 }

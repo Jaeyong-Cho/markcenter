@@ -126,7 +126,7 @@ impl Vault {
         }
     }
 
-    /// The Vault in a folder of another Machine. Only its Documents can be saved for now.
+    /// The Vault in a folder of another Machine, which has no trash.
     pub fn remote(place: Place) -> Self {
         Self {
             machine: Machine::Other(Arc::new(Remote::new(place))),
@@ -208,20 +208,6 @@ impl Vault {
             Machine::This(folder) => folder.join(path).metadata().map(|_| ()),
             Machine::Other(remote) if remote.lists(path) => Ok(()),
             Machine::Other(_) => Err(io::ErrorKind::NotFound.into()),
-        }
-    }
-
-    /// The folder on this computer, to change something in it.
-    fn folder(&self) -> io::Result<&Path> {
-        match &self.machine {
-            Machine::This(folder) => Ok(folder),
-            Machine::Other(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                tr(
-                    "On another machine, documents can only be read and saved for now.",
-                    "다른 컴퓨터에서는 아직 문서를 읽고 저장하는 것만 할 수 있습니다.",
-                ),
-            )),
         }
     }
 
@@ -392,8 +378,12 @@ impl Vault {
         for name in path.split('/') {
             check_name(name).map_err(CreateError::Name)?;
         }
+        let vault = match &self.machine {
+            Machine::This(vault) => vault,
+            Machine::Other(remote) => return remote.create(path, folder),
+        };
         let mut created = Vec::new();
-        let result = self.create_all(path, folder, &mut created);
+        let result = Self::create_all(vault, path, folder, &mut created);
         if result.is_err() {
             remove_created(&created);
         }
@@ -402,12 +392,11 @@ impl Vault {
 
     /// Adds to `created` all that it creates.
     fn create_all(
-        &self,
+        vault: &Path,
         path: &str,
         folder: bool,
         created: &mut Vec<PathBuf>,
     ) -> Result<String, CreateError> {
-        let vault = self.folder()?;
         create_parents(vault, path, created)?;
         let new = vault.join(path);
         // Both fail when something has the name, by the rules of the disk.
@@ -432,12 +421,11 @@ impl Vault {
 
     /// Whether the Document or folder at `from` can be at `to`, as far as can be told before.
     pub fn check_rename(&self, from: &str, to: &str) -> Result<(), CreateError> {
-        let vault = self.folder()?;
-        for name in to.split('/') {
-            if !from.split('/').any(|old| old == name) {
-                check_name(name).map_err(CreateError::Name)?;
-            }
-        }
+        check_new_names(from, to)?;
+        let vault = match &self.machine {
+            Machine::This(vault) => vault,
+            Machine::Other(remote) => return remote.check_rename(from, to),
+        };
         if is_inside(vault, from, to) {
             return Err(CreateError::Inside);
         }
@@ -450,9 +438,16 @@ impl Vault {
     /// Moves the Document or folder at `from` to `to`, with the folders on the way that are missing.
     /// Never replaces what is there. Returns its path as `entries` gives it.
     pub fn rename(&self, from: &str, to: &str) -> Result<String, CreateError> {
+        let vault = match &self.machine {
+            Machine::This(vault) => vault,
+            Machine::Other(remote) => {
+                check_new_names(from, to)?;
+                return remote.rename(from, to);
+            }
+        };
         self.check_rename(from, to)?;
         let mut created = Vec::new();
-        let result = self.rename_into(from, to, &mut created);
+        let result = Self::rename_into(vault, from, to, &mut created);
         if result.is_err() {
             remove_created(&created);
         }
@@ -461,12 +456,11 @@ impl Vault {
 
     /// Adds to `created` all folders that it creates.
     fn rename_into(
-        &self,
+        vault: &Path,
         from: &str,
         to: &str,
         created: &mut Vec<PathBuf>,
     ) -> Result<String, CreateError> {
-        let vault = self.folder()?;
         create_parents(vault, to, created)?;
         let [old, new] = [from, to].map(|path| vault.join(path));
         if differs_in_case(vault, from, to)? {
@@ -488,9 +482,22 @@ impl Vault {
         Err(CreateError::Ignored)
     }
 
-    /// Moves the Document or folder at `path` to the trash, with all that is in it.
+    /// Moves the Document or folder at `path` to the trash, with all that is in it. On another Machine
+    /// it is deleted for good. Never touches the Vault itself, nor what is outside it.
     pub fn delete(&self, path: &str) -> io::Result<()> {
-        let item = self.folder()?.join(path);
+        if path.split('/').any(|name| ["", ".", ".."].contains(&name)) || path.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr(
+                    format!("“{path}” names nothing in the vault."),
+                    format!("“{path}”는 Vault 안의 항목이 아닙니다."),
+                ),
+            ));
+        }
+        let item = match &self.machine {
+            Machine::This(vault) => vault.join(path),
+            Machine::Other(remote) => return remote.delete(path),
+        };
         match &self.trash {
             Trash::System => move_to_trash(&item),
             Trash::Folder(trash) => {
@@ -499,6 +506,16 @@ impl Vault {
             }
         }
     }
+}
+
+/// Whether every system allows the names in `to`. Those that are in `from` may stay.
+fn check_new_names(from: &str, to: &str) -> Result<(), CreateError> {
+    for name in to.split('/') {
+        if !from.split('/').any(|old| old == name) {
+            check_name(name).map_err(CreateError::Name)?;
+        }
+    }
+    Ok(())
 }
 
 /// No shell takes such a character.
@@ -662,6 +679,14 @@ fn listed(vault: &Path, path: &str) -> Option<String> {
     // On some disks several differ only in case.
     let exact = found.iter().find(|found| *found == path);
     exact.or(found.first()).cloned()
+}
+
+/// The path among the `entries` that the disk takes for `path`, if it is there.
+pub(crate) fn listed_among(entries: &[Entry], path: &str) -> Option<String> {
+    let sought = comparable(path);
+    let exact = entries.iter().find(|entry| entry.path == path);
+    let found = exact.or_else(|| entries.iter().find(|it| comparable(&it.path) == sought));
+    found.map(|entry| entry.path.clone())
 }
 
 /// `None` for what a Vault does not show, the Vault's own folder included.

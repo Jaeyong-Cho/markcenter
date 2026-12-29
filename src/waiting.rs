@@ -1,4 +1,5 @@
-//! Editing while the other Machine cannot be reached, and the saves that wait for it.
+//! Editing while the other Machine cannot be reached or a move is being finished, and the saves that
+//! wait for that.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -14,6 +15,9 @@ impl Markcenter {
     /// Whether the open Document can be changed. While its Machine cannot be reached, only one that
     /// has changes: nobody knows what became of the others.
     pub fn can_edit(&self, cx: &App) -> bool {
+        if self.is_being_repaired(cx) {
+            return false;
+        }
         if !self.is_elsewhere() {
             return true;
         }
@@ -23,12 +27,17 @@ impl Markcenter {
             || open.is_some_and(|open| open.read(cx).was_changed())
     }
 
+    /// Whether a save in the open Vault can be done now.
+    pub fn can_save(&self) -> bool {
+        self.opened_vault().is_some_and(Vault::is_connected) && !self.is_finishing()
+    }
+
     /// Does the saves that waited for the open Vault, also those from before a restart.
     pub fn save_waiting(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = self.opened_vault().cloned() else {
             return;
         };
-        if !self.is_elsewhere() || !vault.is_connected() {
+        if !self.can_save() {
             return;
         }
         let known = self.left.iter().chain(self.open_editor()).cloned();
@@ -39,6 +48,9 @@ impl Markcenter {
         for open in known {
             paths.insert(open.read(cx).document.path().to_owned());
             open.update(cx, |open, cx| open.save_waiting(cx));
+        }
+        if !self.is_elsewhere() {
+            return;
         }
         let found = smol::unblock({
             let vault = vault.clone();

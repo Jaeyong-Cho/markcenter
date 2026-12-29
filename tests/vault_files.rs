@@ -1,4 +1,8 @@
-//! Creating and deleting the Documents and folders of a Vault, in real folders.
+//! Creating, moving and deleting the Documents and folders of a Vault, in real folders, on this
+//! computer and on another one.
+
+#[cfg(unix)]
+mod ssh;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -10,16 +14,67 @@ use std::time::Duration;
 use markcenter::vault::{BadName, CreateError, Trash, Vault, document_path};
 use tempfile::TempDir;
 
+/// Opens the Vault in a folder.
+type Open = fn(&Path) -> Vault;
+
+/// Runs each test on this computer, and on another Machine.
+macro_rules! on_each_machine {
+    ($($(#[$meta:meta])* $name:ident,)*) => {
+        mod local {
+            $($(#[$meta])* #[test] fn $name() { super::$name(super::open); })*
+        }
+        #[cfg(unix)]
+        mod remote {
+            $($(#[$meta])* #[test] fn $name() { super::$name(super::ssh::open); })*
+        }
+    };
+}
+
+on_each_machine! {
+    a_new_document_is_empty_and_listed,
+    a_new_folder_is_listed,
+    folders_that_miss_on_the_way_are_created,
+    nothing_is_created_in_place_of_what_is_there,
+    #[cfg(unix)]
+    a_lack_of_permission_is_told_from_a_name_that_is_taken,
+    #[cfg(unix)]
+    a_document_is_not_created_through_a_broken_symlink,
+    of_several_that_create_the_same_document_one_does,
+    a_name_that_differs_only_in_case_is_the_same_where_the_disk_says_so,
+    a_name_that_one_of_the_systems_refuses_is_refused_on_all,
+    what_git_ignores_is_not_created,
+    a_vault_that_is_gone_is_not_created_again,
+    what_is_renamed_is_there_whole_and_only_there,
+    nothing_is_replaced_by_what_is_renamed,
+    a_name_can_change_only_in_case,
+    a_folder_does_not_move_into_itself,
+    a_rename_that_fails_leaves_no_folders,
+    #[cfg(unix)]
+    a_rename_without_permission_says_so,
+    what_git_would_ignore_stays_where_it_is,
+}
+
+/// The Vault in `folder`.
+fn open(folder: &Path) -> Vault {
+    Vault::local(folder)
+}
+
 /// A Vault, and the folder that stands in for the trash.
 struct Folders {
+    open: Open,
     folder: TempDir,
     trash: TempDir,
 }
 
 impl Folders {
-    /// With `files`, each with its path as its text.
+    /// On this computer, with `files`, each with its path as its text.
     fn new(files: &[&str]) -> Self {
+        Self::on(open, files)
+    }
+
+    fn on(open: Open, files: &[&str]) -> Self {
         let folders = Self {
+            open,
             folder: tempfile::tempdir().unwrap(),
             trash: tempfile::tempdir().unwrap(),
         };
@@ -31,7 +86,7 @@ impl Folders {
 
     fn vault(&self) -> Vault {
         let trash = Trash::Folder(self.trash.path().into());
-        Vault::local(self.folder.path()).with_trash(trash)
+        (self.open)(self.folder.path()).with_trash(trash)
     }
 
     fn write(&self, file: &str, text: &str) {
@@ -63,9 +118,8 @@ fn names(folder: &Path) -> Vec<String> {
     names
 }
 
-#[test]
-fn a_new_document_is_empty_and_listed() {
-    let folders = Folders::new(&["guide/a.md"]);
+fn a_new_document_is_empty_and_listed(open: Open) {
+    let folders = Folders::on(open, &["guide/a.md"]);
 
     let created = folders.vault().create_document("guide/첫 글.md");
 
@@ -74,9 +128,8 @@ fn a_new_document_is_empty_and_listed() {
     assert_eq!(folders.listed(), ["guide/", "guide/a.md", "guide/첫 글.md"]);
 }
 
-#[test]
-fn a_new_folder_is_listed() {
-    let folders = Folders::new(&["guide/a.md"]);
+fn a_new_folder_is_listed(open: Open) {
+    let folders = Folders::on(open, &["guide/a.md"]);
 
     let created = folders.vault().create_folder("guide/deep");
 
@@ -84,18 +137,16 @@ fn a_new_folder_is_listed() {
     assert_eq!(folders.listed(), ["guide/", "guide/deep/", "guide/a.md"]);
 }
 
-#[test]
-fn folders_that_miss_on_the_way_are_created() {
-    let folders = Folders::new(&[]);
+fn folders_that_miss_on_the_way_are_created(open: Open) {
+    let folders = Folders::on(open, &[]);
 
     folders.vault().create_document("a/b/c.md").unwrap();
 
     assert_eq!(folders.listed(), ["a/", "a/b/", "a/b/c.md"]);
 }
 
-#[test]
-fn nothing_is_created_in_place_of_what_is_there() {
-    let folders = Folders::new(&["a.md", "guide/b.md"]);
+fn nothing_is_created_in_place_of_what_is_there(open: Open) {
+    let folders = Folders::on(open, &["a.md", "guide/b.md"]);
     let vault = folders.vault();
     fs::create_dir(folders.folder.path().join("folder.md")).unwrap();
 
@@ -115,11 +166,10 @@ fn nothing_is_created_in_place_of_what_is_there() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_lack_of_permission_is_told_from_a_name_that_is_taken() {
+fn a_lack_of_permission_is_told_from_a_name_that_is_taken(open: Open) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let folders = Folders::new(&["guide/a.md"]);
+    let folders = Folders::on(open, &["guide/a.md"]);
     let vault = folders.vault();
     let guide = folders.folder.path().join("guide");
     fs::set_permissions(&guide, fs::Permissions::from_mode(0o555)).unwrap();
@@ -144,9 +194,8 @@ fn a_lack_of_permission_is_told_from_a_name_that_is_taken() {
 
 /// Where a check before the write would see nothing, as for a file that appears in between.
 #[cfg(unix)]
-#[test]
-fn a_document_is_not_created_through_a_broken_symlink() {
-    let folders = Folders::new(&[]);
+fn a_document_is_not_created_through_a_broken_symlink(open: Open) {
+    let folders = Folders::on(open, &[]);
     let elsewhere = folders.trash.path().join("elsewhere.md");
     std::os::unix::fs::symlink(&elsewhere, folders.folder.path().join("a.md")).unwrap();
 
@@ -156,9 +205,8 @@ fn a_document_is_not_created_through_a_broken_symlink() {
     assert!(!elsewhere.exists());
 }
 
-#[test]
-fn of_several_that_create_the_same_document_one_does() {
-    let folders = Folders::new(&[]);
+fn of_several_that_create_the_same_document_one_does(open: Open) {
+    let folders = Folders::on(open, &[]);
     let vault = folders.vault();
 
     let created = thread::scope(|scope| {
@@ -174,9 +222,8 @@ fn of_several_that_create_the_same_document_one_does() {
     assert_eq!(created, 1);
 }
 
-#[test]
-fn a_name_that_differs_only_in_case_is_the_same_where_the_disk_says_so() {
-    let folders = Folders::new(&["Guide/Note.md"]);
+fn a_name_that_differs_only_in_case_is_the_same_where_the_disk_says_so(open: Open) {
+    let folders = Folders::on(open, &["Guide/Note.md"]);
     let vault = folders.vault();
     let one_case = folders.folder.path().join("guide").exists();
 
@@ -194,9 +241,8 @@ fn a_name_that_differs_only_in_case_is_the_same_where_the_disk_says_so() {
     assert_eq!(folders.read("Guide/Note.md"), "Guide/Note.md");
 }
 
-#[test]
-fn a_name_that_one_of_the_systems_refuses_is_refused_on_all() {
-    let folders = Folders::new(&[]);
+fn a_name_that_one_of_the_systems_refuses_is_refused_on_all(open: Open) {
+    let folders = Folders::on(open, &[]);
     let vault = folders.vault();
     let long = "가".repeat(85) + ".md";
     let refused = [
@@ -235,9 +281,8 @@ fn a_name_that_one_of_the_systems_refuses_is_refused_on_all() {
     }
 }
 
-#[test]
-fn what_git_ignores_is_not_created() {
-    let folders = Folders::new(&[]);
+fn what_git_ignores_is_not_created(open: Open) {
+    let folders = Folders::on(open, &[]);
     let git = Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(folders.folder.path())
@@ -259,12 +304,11 @@ fn what_git_ignores_is_not_created() {
     vault.create_document("kept.md").unwrap();
 }
 
-#[test]
-fn a_vault_that_is_gone_is_not_created_again() {
-    let folders = Folders::new(&[]);
+fn a_vault_that_is_gone_is_not_created_again(open: Open) {
+    let folders = Folders::on(open, &[]);
     let gone = folders.folder.path().join("gone");
 
-    let created = Vault::local(&gone).create_document("a/b.md");
+    let created = open(&gone).create_document("a/b.md");
 
     match created {
         Err(CreateError::Failed(error)) => assert_eq!(error.kind(), ErrorKind::NotFound),
@@ -309,9 +353,8 @@ fn deleting_what_is_gone_is_an_error() {
     assert!(Vault::local(folders.folder.path()).delete("a.md").is_err());
 }
 
-#[test]
-fn what_is_renamed_is_there_whole_and_only_there() {
-    let folders = Folders::new(&["a.md", "guide/b.md", "guide/deep/picture.png"]);
+fn what_is_renamed_is_there_whole_and_only_there(open: Open) {
+    let folders = Folders::on(open, &["a.md", "guide/b.md", "guide/deep/picture.png"]);
     let vault = folders.vault();
 
     let renamed = vault.rename("a.md", "new/deep/첫 글.md").unwrap();
@@ -336,9 +379,8 @@ fn what_is_renamed_is_there_whole_and_only_there() {
     );
 }
 
-#[test]
-fn nothing_is_replaced_by_what_is_renamed() {
-    let folders = Folders::new(&["a.md", "b.md", "guide/c.md"]);
+fn nothing_is_replaced_by_what_is_renamed(open: Open) {
+    let folders = Folders::on(open, &["a.md", "b.md", "guide/c.md"]);
     let vault = folders.vault();
     fs::create_dir(folders.folder.path().join("empty")).unwrap();
     #[cfg(unix)]
@@ -364,9 +406,8 @@ fn nothing_is_replaced_by_what_is_renamed() {
     assert_eq!(folders.read("guide/c.md"), "guide/c.md");
 }
 
-#[test]
-fn a_name_can_change_only_in_case() {
-    let folders = Folders::new(&["note.md", "guide/a.md", "x/b.md", "x/other.md"]);
+fn a_name_can_change_only_in_case(open: Open) {
+    let folders = Folders::on(open, &["note.md", "guide/a.md", "x/b.md", "x/other.md"]);
     let vault = folders.vault();
     let one_case = folders.folder.path().join("NOTE.md").exists();
 
@@ -387,9 +428,8 @@ fn a_name_can_change_only_in_case() {
     }
 }
 
-#[test]
-fn a_folder_does_not_move_into_itself() {
-    let folders = Folders::new(&["guide/a.md", "guide 2/b.md"]);
+fn a_folder_does_not_move_into_itself(open: Open) {
+    let folders = Folders::on(open, &["guide/a.md", "guide 2/b.md"]);
     let vault = folders.vault();
     let one_case = folders.folder.path().join("GUIDE").exists();
 
@@ -409,15 +449,14 @@ fn a_folder_does_not_move_into_itself() {
     vault.rename("guide", "guide 2/guide").unwrap();
 }
 
-#[test]
-fn a_rename_that_fails_leaves_no_folders() {
+fn a_rename_that_fails_leaves_no_folders(open: Open) {
     // A name that this system allows, and another does not.
     let odd = if cfg!(windows) {
         "가".repeat(85) + ".md"
     } else {
         "b?.md".into()
     };
-    let folders = Folders::new(&["a.md", &odd]);
+    let folders = Folders::on(open, &["a.md", &odd]);
     let vault = folders.vault();
 
     match vault.rename("gone.md", "x/y/gone.md") {
@@ -435,11 +474,10 @@ fn a_rename_that_fails_leaves_no_folders() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_rename_without_permission_says_so() {
+fn a_rename_without_permission_says_so(open: Open) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let folders = Folders::new(&["guide/a.md", "x/b.md"]);
+    let folders = Folders::on(open, &["guide/a.md", "x/b.md"]);
     let vault = folders.vault();
     let guide = folders.folder.path().join("guide");
     fs::set_permissions(&guide, fs::Permissions::from_mode(0o555)).unwrap();
@@ -477,9 +515,8 @@ fn a_folder_that_is_in_use_for_a_moment_is_renamed() {
     assert_eq!(folders.read("manual/a.md"), "guide/a.md");
 }
 
-#[test]
-fn what_git_would_ignore_stays_where_it_is() {
-    let folders = Folders::new(&["a.md", "guide/b.md"]);
+fn what_git_would_ignore_stays_where_it_is(open: Open) {
+    let folders = Folders::on(open, &["a.md", "guide/b.md"]);
     let git = Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(folders.folder.path())

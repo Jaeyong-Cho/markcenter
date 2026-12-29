@@ -123,7 +123,8 @@ pub fn machines(server: &Server) -> Vec<(&'static str, String)> {
         let bin = server.path(&name.replace(' ', "-"));
         fs::create_dir_all(&bin).unwrap();
         for program in [
-            "sh", "find", "cat", "ls", "stat", "git", "cmp", "cp", "ln", "mkdir", "mv", "rm", "wc",
+            "sh", "find", "cat", "ls", "stat", "git", "cmp", "cp", "df", "ln", "mkdir", "mv", "rm",
+            "rmdir", "wc",
         ] {
             let found = ["/usr/bin", "/bin"].map(|folder| Path::new(folder).join(program));
             let found = found.iter().find(|program| program.exists());

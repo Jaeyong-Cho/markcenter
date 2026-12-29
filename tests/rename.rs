@@ -1,6 +1,11 @@
-//! Renaming and moving in a Vault with its Links and Drafts, in real folders.
+//! Renaming and moving in a Vault with its Links and Drafts, in real folders, on this computer and on
+//! another one.
+
+#[cfg(unix)]
+mod ssh;
 
 use std::fs;
+use std::path::Path;
 
 use markcenter::document::{Document, Theirs};
 use markcenter::draft::{Draft, Drafts, Pending};
@@ -8,16 +13,55 @@ use markcenter::rename::{Journal, NotRepaired, Plan, Why};
 use markcenter::vault::{CreateError, Vault};
 use tempfile::TempDir;
 
+/// Opens the Vault in a folder.
+type Open = fn(&Path) -> Vault;
+
+/// Runs each test on this computer, and on another Machine.
+macro_rules! on_each_machine {
+    ($($(#[$meta:meta])* $name:ident,)*) => {
+        mod local {
+            $($(#[$meta])* #[test] fn $name() { super::$name(super::open); })*
+        }
+        #[cfg(unix)]
+        mod remote {
+            $($(#[$meta])* #[test] fn $name() { super::$name(super::ssh::open); })*
+        }
+    };
+}
+
+on_each_machine! {
+    a_rename_tells_what_it_changes_and_then_does_it,
+    a_draft_moves_with_its_document_and_stays_out_of_the_file,
+    a_save_that_waits_moves_with_its_document,
+    a_draft_that_links_to_what_moves_is_repaired_with_its_file,
+    a_conflict_stays_one,
+    the_draft_of_a_deleted_document_is_not_replaced,
+    what_was_changed_since_is_left_alone_and_named,
+    a_document_that_cannot_be_read_is_named_before,
+    a_document_that_cannot_be_written_is_named_and_stays_whole,
+    nothing_changes_when_the_item_cannot_move,
+    a_move_that_a_crash_cut_off_is_finished,
+    a_folder_moves_with_its_documents_and_drafts,
+}
+
+/// The Vault in `folder`.
+fn open(folder: &Path) -> Vault {
+    Vault::local(folder)
+}
+
 /// A Vault, and where the app keeps its own files.
 struct Folders {
+    vault: Vault,
     folder: TempDir,
     own: TempDir,
 }
 
 impl Folders {
-    fn new(files: &[(&str, &str)]) -> Self {
+    fn on(open: Open, files: &[(&str, &str)]) -> Self {
+        let folder = tempfile::tempdir().unwrap();
         let folders = Self {
-            folder: tempfile::tempdir().unwrap(),
+            vault: open(folder.path()),
+            folder,
             own: tempfile::tempdir().unwrap(),
         };
         for (file, text) in files {
@@ -27,7 +71,7 @@ impl Folders {
     }
 
     fn vault(&self) -> Vault {
-        Vault::local(self.folder.path())
+        self.vault.clone()
     }
 
     fn drafts(&self) -> Drafts {
@@ -73,6 +117,15 @@ impl Folders {
         plan.carry_out(&self.vault(), &self.drafts(), &self.journal())
     }
 
+    /// Finishes a move as the app does after a start.
+    fn finish(&self) -> Option<(Plan, Vec<NotRepaired>)> {
+        let journal = self.journal();
+        let resumed = journal.resume(&self.vault(), &self.drafts()).unwrap();
+        let (mut plan, mut not_repaired) = resumed?;
+        not_repaired.extend(plan.repair(&self.vault(), &journal));
+        Some((plan, not_repaired))
+    }
+
     fn open(&self, document: &str) -> Document {
         let document = Document::open(self.vault(), document.into(), self.drafts());
         document.unwrap().unwrap()
@@ -85,14 +138,16 @@ fn links(plan: &Plan) -> Vec<(&str, usize)> {
     links.map(|(path, count)| (&**path, *count)).collect()
 }
 
-#[test]
-fn a_rename_tells_what_it_changes_and_then_does_it() {
-    let folders = Folders::new(&[
-        ("a.md", "[[note]] [n](guide/note.md)\r\n[[b]]"),
-        ("b.md", "nothing"),
-        ("guide/note.md", "[a](../a.md) ![p](p.png)"),
-        ("guide/other.md", "[n](note.md)"),
-    ]);
+fn a_rename_tells_what_it_changes_and_then_does_it(open: Open) {
+    let folders = Folders::on(
+        open,
+        &[
+            ("a.md", "[[note]] [n](guide/note.md)\r\n[[b]]"),
+            ("b.md", "nothing"),
+            ("guide/note.md", "[a](../a.md) ![p](p.png)"),
+            ("guide/other.md", "[n](note.md)"),
+        ],
+    );
 
     let mut plan = folders.plan("guide/note.md", "memo.md");
 
@@ -114,9 +169,8 @@ fn a_rename_tells_what_it_changes_and_then_does_it() {
     );
 }
 
-#[test]
-fn a_draft_moves_with_its_document_and_stays_out_of_the_file() {
-    let folders = Folders::new(&[("guide/note.md", "[a](a.md)"), ("guide/a.md", "")]);
+fn a_draft_moves_with_its_document_and_stays_out_of_the_file(open: Open) {
+    let folders = Folders::on(open, &[("guide/note.md", "[a](a.md)"), ("guide/a.md", "")]);
     folders.keep_draft("guide/note.md", "[a](a.md)", "[a](a.md) typed [b](a.md)");
 
     let mut plan = folders.plan("guide/note.md", "note.md");
@@ -136,9 +190,8 @@ fn a_draft_moves_with_its_document_and_stays_out_of_the_file() {
 }
 
 /// As on another Machine that cannot be reached.
-#[test]
-fn a_save_that_waits_moves_with_its_document() {
-    let folders = Folders::new(&[("guide/note.md", "[a](a.md)"), ("guide/a.md", "")]);
+fn a_save_that_waits_moves_with_its_document(open: Open) {
+    let folders = Folders::on(open, &[("guide/note.md", "[a](a.md)"), ("guide/a.md", "")]);
     folders.keep_draft("guide/note.md", "[a](a.md)", "later");
     let id = folders.vault().id();
     let mut draft = folders
@@ -160,9 +213,11 @@ fn a_save_that_waits_moves_with_its_document() {
     assert!(document.has_draft() && document.waiting().is_none());
 }
 
-#[test]
-fn a_draft_that_links_to_what_moves_is_repaired_with_its_file() {
-    let folders = Folders::new(&[("a.md", "[[note]]"), ("b.md", "x"), ("note.md", "")]);
+fn a_draft_that_links_to_what_moves_is_repaired_with_its_file(open: Open) {
+    let folders = Folders::on(
+        open,
+        &[("a.md", "[[note]]"), ("b.md", "x"), ("note.md", "")],
+    );
     folders.keep_draft("a.md", "[[note]]", "[[note]] typed");
     // Only its Draft has a Link.
     folders.keep_draft("b.md", "x", "x [[note]]");
@@ -180,9 +235,8 @@ fn a_draft_that_links_to_what_moves_is_repaired_with_its_file() {
     }
 }
 
-#[test]
-fn a_conflict_stays_one() {
-    let folders = Folders::new(&[("a.md", "[[note]] theirs"), ("note.md", "")]);
+fn a_conflict_stays_one(open: Open) {
+    let folders = Folders::on(open, &[("a.md", "[[note]] theirs"), ("note.md", "")]);
     folders.keep_draft("a.md", "[[note]]", "[[note]] mine");
 
     let mut plan = folders.plan("note.md", "memo.md");
@@ -196,9 +250,8 @@ fn a_conflict_stays_one() {
     );
 }
 
-#[test]
-fn the_draft_of_a_deleted_document_is_not_replaced() {
-    let folders = Folders::new(&[("note.md", "")]);
+fn the_draft_of_a_deleted_document_is_not_replaced(open: Open) {
+    let folders = Folders::on(open, &[("note.md", "")]);
     folders.keep_draft("gone.md", "", "all that is left");
     folders.keep_draft("guide/gone.md", "", "all that is left");
 
@@ -208,15 +261,17 @@ fn the_draft_of_a_deleted_document_is_not_replaced() {
     }
 }
 
-#[test]
-fn what_was_changed_since_is_left_alone_and_named() {
-    let folders = Folders::new(&[
-        ("a.md", "[[note]]"),
-        ("b.md", "[[note]]"),
-        ("c.md", "[[note]]"),
-        ("d.md", ""),
-        ("note.md", ""),
-    ]);
+fn what_was_changed_since_is_left_alone_and_named(open: Open) {
+    let folders = Folders::on(
+        open,
+        &[
+            ("a.md", "[[note]]"),
+            ("b.md", "[[note]]"),
+            ("c.md", "[[note]]"),
+            ("d.md", ""),
+            ("note.md", ""),
+        ],
+    );
     folders.keep_draft("d.md", "", "[[note]]");
     let mut plan = folders.plan("note.md", "memo.md");
     folders.write("a.md", "[[note]] changed");
@@ -234,9 +289,8 @@ fn what_was_changed_since_is_left_alone_and_named() {
     assert_eq!(folders.read("c.md"), "[[memo]]");
 }
 
-#[test]
-fn a_document_that_cannot_be_read_is_named_before() {
-    let folders = Folders::new(&[("a.md", ""), ("note.md", "")]);
+fn a_document_that_cannot_be_read_is_named_before(open: Open) {
+    let folders = Folders::on(open, &[("a.md", ""), ("note.md", "")]);
     folders.write("latin.md", b"[[note]] \xe9");
 
     let plan = folders.plan("note.md", "memo.md");
@@ -245,9 +299,8 @@ fn a_document_that_cannot_be_read_is_named_before() {
     assert!(links(&plan).is_empty());
 }
 
-#[test]
-fn a_document_that_cannot_be_written_is_named_and_stays_whole() {
-    let folders = Folders::new(&[("a.md", "[[note]]"), ("note.md", "")]);
+fn a_document_that_cannot_be_written_is_named_and_stays_whole(open: Open) {
+    let folders = Folders::on(open, &[("a.md", "[[note]]"), ("note.md", "")]);
     let file = folders.folder.path().join("a.md");
     let mut permissions = fs::metadata(&file).unwrap().permissions();
     permissions.set_readonly(true);
@@ -263,9 +316,8 @@ fn a_document_that_cannot_be_written_is_named_and_stays_whole() {
     assert_eq!(folders.read("a.md"), "[[note]]");
 }
 
-#[test]
-fn nothing_changes_when_the_item_cannot_move() {
-    let folders = Folders::new(&[("a.md", "[[note]]"), ("note.md", "file")]);
+fn nothing_changes_when_the_item_cannot_move(open: Open) {
+    let folders = Folders::on(open, &[("a.md", "[[note]]"), ("note.md", "file")]);
     folders.keep_draft("note.md", "file", "draft");
     let mut plan = folders.plan("note.md", "memo.md");
     // Created by another program meanwhile.
@@ -277,31 +329,28 @@ fn nothing_changes_when_the_item_cannot_move() {
     assert_eq!(folders.read("a.md"), "[[note]]");
     assert_eq!(folders.read("memo.md"), "other");
     assert_eq!(folders.draft("note.md").unwrap().1, "draft");
-    let left = folders
-        .journal()
-        .finish(&folders.vault(), &folders.drafts());
-    assert!(left.unwrap().is_none());
+    assert!(folders.finish().is_none());
 }
 
-#[test]
-fn a_move_that_a_crash_cut_off_is_finished() {
+fn a_move_that_a_crash_cut_off_is_finished(open: Open) {
     let new = || {
-        let folders = Folders::new(&[
-            ("a.md", "[[note]]"),
-            ("b.md", "[[note]]"),
-            ("c.md", "[[note]]"),
-            ("guide/note.md", "[a](../a.md)"),
-        ]);
+        let folders = Folders::on(
+            open,
+            &[
+                ("a.md", "[[note]]"),
+                ("b.md", "[[note]]"),
+                ("c.md", "[[note]]"),
+                ("guide/note.md", "[a](../a.md)"),
+            ],
+        );
         folders.keep_draft("guide/note.md", "[a](../a.md)", "[a](../a.md) typed");
         folders.keep_draft("c.md", "[[note]]", "[[note]] typed");
         folders
     };
     let finish = |folders: &Folders| {
-        let journal = folders.journal();
-        let finished = journal.finish(&folders.vault(), &folders.drafts()).unwrap();
+        let finished = folders.finish();
         // Only once.
-        let again = journal.finish(&folders.vault(), &folders.drafts()).unwrap();
-        assert!(again.is_none());
+        assert!(!folders.journal().has(&folders.vault()) && folders.finish().is_none());
         finished
     };
 
@@ -321,6 +370,9 @@ fn a_move_that_a_crash_cut_off_is_finished() {
     folders.write("a.md", "[[memo]]");
     folders.write("b.md", "[[note]] changed");
 
+    let journal = folders.journal();
+    let now = journal.path(&folders.vault(), "guide/note.md").unwrap();
+    assert_eq!(now, "memo.md");
     let (finished, not_repaired) = finish(&folders).unwrap();
 
     assert_eq!(finished.path("guide/note.md"), "memo.md");
@@ -338,13 +390,15 @@ fn a_move_that_a_crash_cut_off_is_finished() {
     }
 }
 
-#[test]
-fn a_folder_moves_with_its_documents_and_drafts() {
-    let folders = Folders::new(&[
-        ("a.md", "[c](guide/deep/c.md)"),
-        ("guide/deep/c.md", "[a](../../a.md)"),
-        ("Manual/x.md", ""),
-    ]);
+fn a_folder_moves_with_its_documents_and_drafts(open: Open) {
+    let folders = Folders::on(
+        open,
+        &[
+            ("a.md", "[c](guide/deep/c.md)"),
+            ("guide/deep/c.md", "[a](../../a.md)"),
+            ("Manual/x.md", ""),
+        ],
+    );
     folders.keep_draft("guide/deep/c.md", "[a](../../a.md)", "typed");
     folders.keep_draft("guide/deleted.md", "", "all that is left");
 

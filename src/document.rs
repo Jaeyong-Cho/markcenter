@@ -430,7 +430,7 @@ impl Document {
     }
 }
 
-/// Moves the Document or folder at `path` to the trash, then drops the Drafts of what was in it:
+/// Deletes the Document or folder at `path` as `Vault::delete` does, then drops the Drafts of what was in it:
 /// kept, they would turn up in a new Document of the same name. The user has to agree to that.
 pub fn delete(vault: &Vault, path: &str, drafts: &Drafts) -> io::Result<()> {
     let within = drafts.within(&vault.id(), path)?;
