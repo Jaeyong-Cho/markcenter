@@ -4288,6 +4288,7 @@ dependencies = [
  "data-url",
  "dirs 6.0.0",
  "embed-resource",
+ "glob",
  "gpui-kit",
  "icu_normalizer",
  "ignore",

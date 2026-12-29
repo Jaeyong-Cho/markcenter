@@ -1,4 +1,7 @@
-//! What a Vault reports of changes to a real folder.
+//! What a Vault reports of changes to a real folder, on this computer and on another one.
+
+#[cfg(unix)]
+mod ssh;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -17,6 +20,37 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// Longer than a report usually takes.
 const QUIET: Duration = Duration::from_millis(1500);
 
+/// Opens the Vault in a folder.
+type Open = fn(&Path) -> Vault;
+
+fn open(folder: &Path) -> Vault {
+    Vault::local(folder)
+}
+
+/// Runs each test on this computer, and on another Machine.
+macro_rules! on_each_machine {
+    ($($name:ident,)*) => {
+        mod local {
+            $(#[test] fn $name() { super::$name(super::open); })*
+        }
+        #[cfg(unix)]
+        mod remote {
+            $(#[test] fn $name() { super::$name(super::ssh::open); })*
+        }
+    };
+}
+
+on_each_machine! {
+    the_first_report_holds_everything,
+    a_changed_file_is_reported_without_a_list,
+    files_that_come_and_go_are_reported_with_the_list,
+    a_file_that_another_one_replaces_is_reported,
+    git_is_noticed,
+    what_is_hidden_or_ignored_is_not_reported,
+    a_vault_that_is_gone_is_an_error_until_it_is_back,
+    a_check_without_changes_reports_nothing,
+}
+
 struct Watched {
     dir: TempDir,
     watch: Watch,
@@ -25,13 +59,13 @@ struct Watched {
 
 impl Watched {
     /// Watches a folder that holds `files`, once the first report is there.
-    fn new(files: &[&str]) -> Self {
+    fn new(open: Open, files: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for file in files {
             write(dir.path(), file, "old");
         }
         let (send, reports) = channel();
-        let watch = watch(Vault::local(dir.path()), move |report| {
+        let watch = watch(open(dir.path()), move |report| {
             // Fails only once the test is over.
             let _ = send.send(report);
         });
@@ -83,13 +117,12 @@ fn write(folder: &Path, file: &str, text: &str) {
     fs::write(file, text).unwrap();
 }
 
-#[test]
-fn the_first_report_holds_everything() {
+fn the_first_report_holds_everything(open: Open) {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a/b.md", "");
     write(dir.path(), "picture.png", "");
     let (send, reports) = channel();
-    let _watch = watch(Vault::local(dir.path()), move |report| {
+    let _watch = watch(open(dir.path()), move |report| {
         let _ = send.send(report);
     });
 
@@ -100,9 +133,8 @@ fn the_first_report_holds_everything() {
     assert_eq!(first.files, ["a/b.md", "picture.png"]);
 }
 
-#[test]
-fn a_changed_file_is_reported_without_a_list() {
-    let vault = Watched::new(&["a.md", "sub/b.md", "picture.png"]);
+fn a_changed_file_is_reported_without_a_list(open: Open) {
+    let vault = Watched::new(open, &["a.md", "sub/b.md", "picture.png"]);
 
     write(vault.path(), "sub/b.md", "new text");
     assert_eq!(vault.expect(&["sub/b.md"]), None);
@@ -111,9 +143,8 @@ fn a_changed_file_is_reported_without_a_list() {
     assert_eq!(vault.expect(&["picture.png"]), None);
 }
 
-#[test]
-fn files_that_come_and_go_are_reported_with_the_list() {
-    let vault = Watched::new(&["a.md"]);
+fn files_that_come_and_go_are_reported_with_the_list(open: Open) {
+    let vault = Watched::new(open, &["a.md"]);
 
     write(vault.path(), "new/deep/b.md", "");
     let listed = vault.expect(&["new/deep/b.md"]).unwrap();
@@ -137,9 +168,8 @@ fn files_that_come_and_go_are_reported_with_the_list() {
 }
 
 /// As git and many editors save.
-#[test]
-fn a_file_that_another_one_replaces_is_reported() {
-    let vault = Watched::new(&["a.md"]);
+fn a_file_that_another_one_replaces_is_reported(open: Open) {
+    let vault = Watched::new(open, &["a.md"]);
 
     for text in ["one", "two"] {
         write(vault.path(), ".a.md.swp", text);
@@ -148,9 +178,8 @@ fn a_file_that_another_one_replaces_is_reported() {
     }
 }
 
-#[test]
-fn git_is_noticed() {
-    let vault = Watched::new(&["a.md", "b.md"]);
+fn git_is_noticed(open: Open) {
+    let vault = Watched::new(open, &["a.md", "b.md"]);
     let git = |args: &[&str]| {
         let git = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -176,9 +205,8 @@ fn git_is_noticed() {
     );
 }
 
-#[test]
-fn what_is_hidden_or_ignored_is_not_reported() {
-    let vault = Watched::new(&["a.md"]);
+fn what_is_hidden_or_ignored_is_not_reported(open: Open) {
+    let vault = Watched::new(open, &["a.md"]);
     fs::create_dir(vault.path().join(".git")).unwrap();
     write(vault.path(), ".gitignore", "/out\n");
     write(vault.path(), "out/b.md", "");
@@ -191,9 +219,8 @@ fn what_is_hidden_or_ignored_is_not_reported() {
     vault.expect(&["out/b.md"]);
 }
 
-#[test]
-fn a_vault_that_is_gone_is_an_error_until_it_is_back() {
-    let vault = Watched::new(&["sub/a.md"]);
+fn a_vault_that_is_gone_is_an_error_until_it_is_back(open: Open) {
+    let vault = Watched::new(open, &["sub/a.md"]);
     let folder = vault.path().to_owned();
 
     fs::remove_dir_all(&folder).unwrap();
@@ -218,9 +245,8 @@ fn a_vault_that_is_gone_is_an_error_until_it_is_back() {
     vault.expect(&["b.md"]);
 }
 
-#[test]
-fn a_check_without_changes_reports_nothing() {
-    let vault = Watched::new(&["a.md"]);
+fn a_check_without_changes_reports_nothing(open: Open) {
+    let vault = Watched::new(open, &["a.md"]);
     vault.watch.check();
     vault.expect_nothing();
 }

@@ -53,7 +53,7 @@ impl Markcenter {
             return;
         }
         // Wherever the source shows, that is what is searched: there the user can also replace.
-        if self.layout.mode != Mode::Read {
+        if self.mode() != Mode::Read {
             if let Some(editor) = document.read(cx).open_editor().cloned() {
                 editor.update(cx, |editor, cx| editor.open_search(false, cx));
             }
@@ -158,7 +158,7 @@ impl Markcenter {
         let Some(bar) = &self.find_bar else {
             return Vec::new();
         };
-        if self.layout.mode != Mode::Read {
+        if self.mode() != Mode::Read {
             return Vec::new();
         }
         let color = cx.theme().yellow;
@@ -174,7 +174,7 @@ impl Markcenter {
     /// The bar, once the user looks for something in the rendered view.
     pub fn find_bar(&self, cx: &Context<Self>) -> Option<Div> {
         let bar = self.find_bar.as_ref()?;
-        if self.layout.mode != Mode::Read || !matches!(self.content, Content::Document { .. }) {
+        if self.mode() != Mode::Read || !matches!(self.content, Content::Document { .. }) {
             return None;
         }
         let none = bar.found.is_empty();

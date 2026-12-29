@@ -96,13 +96,19 @@ impl Drafts {
         }
     }
 
-    /// Named by a hash, since a path can be too long for a name. FNV-1a, since that of the standard
-    /// library may change with its version, and a newer app must still find the Draft.
+    /// Named by a hash, since a path can be too long for a name.
     fn file(&self, vault: &str, document: &str) -> PathBuf {
-        let bytes = vault.bytes().chain([0]).chain(document.bytes());
-        let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-        self.folder.join(format!("{hash:016x}.json"))
+        self.folder
+            .join(format!("{}.json", hash(&[vault, document])))
     }
+}
+
+/// A name for a file about the `parts`. FNV-1a, since that of the standard library may change with
+/// its version, and a newer app must still find the file.
+pub(crate) fn hash(parts: &[&str]) -> String {
+    let bytes = parts.join("\0").into_bytes().into_iter();
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
 }

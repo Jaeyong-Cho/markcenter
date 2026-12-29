@@ -49,13 +49,13 @@ struct Finder {
 
 /// Opens the dialog, in place of one that is open.
 pub fn open(app: &Entity<Markcenter>, by: FindBy, window: &mut Window, cx: &mut App) {
-    let Some(folder) = app.read(cx).opened_vault() else {
+    let Some(vault) = app.read(cx).opened_vault().cloned() else {
         return;
     };
     let finder = Finder {
         app: app.downgrade(),
         by,
-        vault: Vault::local(folder),
+        vault,
         documents: None,
         query: Arc::new(Query::new("")),
         found: Vec::new(),
@@ -92,7 +92,7 @@ pub fn open(app: &Entity<Markcenter>, by: FindBy, window: &mut Window, cx: &mut 
 impl Finder {
     fn list_documents(&mut self, window: &Window, cx: &mut Context<ListState<Self>>) {
         let vault = self.vault.clone();
-        let documents = cx.background_spawn(async move { vault.documents() });
+        let documents = cx.background_spawn(smol::unblock(move || vault.documents()));
         self.work = cx.spawn_in(window, async move |list, cx| {
             let documents = documents.await;
             // Fails only once the window is gone.

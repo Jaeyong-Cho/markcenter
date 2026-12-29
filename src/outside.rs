@@ -33,6 +33,12 @@ pub struct Outside {
     show: Option<String>,
     /// Whether the open Document changed while it was read.
     missed: bool,
+    /// Whether the Vault was ever listed.
+    listed: bool,
+    /// Why what is shown of a Vault on another Machine may be old.
+    pub problem: Option<io::Error>,
+    /// Looks for a Document that is not listed. Replacing it stops it.
+    pub looking: Option<Task<()>>,
     comparison: Option<Comparison>,
     /// The paths of the Documents that have a Draft. `None` until the Vault is listed.
     drafts: Option<HashSet<String>>,
@@ -113,6 +119,11 @@ impl Markcenter {
         cx.notify();
         let changes = match report {
             Ok(changes) => changes,
+            // The copies are still there.
+            Err(error) if self.outside.listed && self.is_read_only() => {
+                self.outside.problem = Some(error);
+                return;
+            }
             Err(error) => {
                 self.outside.listing = None;
                 self.outline.forget_vault();
@@ -120,20 +131,27 @@ impl Markcenter {
                 return;
             }
         };
+        let mended = self.outside.problem.take().is_some();
+        if mended {
+            self.connected_again(cx);
+        }
         if let Some(entries) = changes.entries {
+            self.outside.listed = true;
             self.list(Task::ready(Ok(entries)), None, cx);
         }
         self.read_links(&changes.files, cx);
         let Some(vault) = self.opened_vault() else {
             return;
         };
-        let others = changes.files.iter().map(|file| vault.join(file));
+        let others = changes.files.iter().map(|file| vault.file(file));
         let others: HashSet<_> = others.filter(|file| !is_document(file)).collect();
         media::refresh_files(&others, cx);
         let Some(path) = self.opened_document().map(str::to_owned) else {
             return;
         };
-        if !changes.files.contains(&path) {
+        // It may have been missing for lack of a connection.
+        let retry = mended && matches!(self.content, Content::Failed(_));
+        if !changes.files.contains(&path) && !retry {
             return;
         }
         if self.navigation.is_reading() {
@@ -155,7 +173,7 @@ impl Markcenter {
         show: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(vault) = self.opened_vault().map(Vault::local) else {
+        let Some(vault) = self.opened_vault().cloned() else {
             return;
         };
         if show.is_some() {
@@ -213,7 +231,7 @@ impl Markcenter {
     /// Has the tree show whether the `document` has a Draft.
     pub fn mark_draft(&mut self, document: &Entity<OpenDocument>, cx: &App) {
         let open = document.read(cx);
-        if self.opened_vault().map(Vault::local).as_ref() != Some(open.document.vault()) {
+        if self.opened_vault() != Some(open.document.vault()) {
             return;
         }
         if let Some(drafts) = &mut self.outside.drafts {

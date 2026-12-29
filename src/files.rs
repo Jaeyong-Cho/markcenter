@@ -19,11 +19,11 @@ use gpui_kit::*;
 use markcenter::document;
 use markcenter::language::tr;
 use markcenter::layout::Mode;
-use markcenter::vault::{BadName, CreateError, Vault, document_path, is_within};
+use markcenter::vault::{BadName, CreateError, document_path, is_within};
 
 use crate::editor::OpenDocument;
 use crate::open::{Content, notify};
-use crate::{Markcenter, drafts};
+use crate::{Markcenter, drafts, media};
 
 /// What to create.
 #[derive(Clone, Copy, PartialEq)]
@@ -70,7 +70,17 @@ pub fn menu(
     app: &Entity<Markcenter>,
     item: &TreeEntry,
     window: &Window,
+    cx: &App,
 ) -> PopupMenu {
+    if app.read(cx).is_read_only() {
+        return menu.item(
+            PopupMenuItem::new(tr(
+                "This vault can only be read for now",
+                "이 Vault는 아직 읽기만 할 수 있습니다",
+            ))
+            .disabled(true),
+        );
+    }
     let (path, folder) = (item.item().id.to_string(), item.is_folder());
     let parent = if folder {
         path.clone()
@@ -202,7 +212,15 @@ impl Markcenter {
     }
 
     /// Offers to create the Document at `path`, where a Link leads.
-    pub fn offer_document(&self, path: String, window: &Window, cx: &mut Context<Self>) {
+    pub fn offer_document(&self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            let nothing = tr(
+                format!("This link leads to no document yet: “{path}”"),
+                format!("이 링크가 가리키는 문서가 아직 없습니다: “{path}”"),
+            );
+            media::not_opened(&io::Error::other(nothing), window, cx);
+            return;
+        }
         let app = cx.entity();
         // Once the click is handled, or the text takes the focus from the dialog.
         window.defer(cx, move |window, cx| {
@@ -249,14 +267,16 @@ impl Markcenter {
         path: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), CreateError>> {
-        let Some(folder) = self.opened_vault().map(ToOwned::to_owned) else {
+        let Some(vault) = self.opened_vault().cloned() else {
             return Task::ready(Ok(()));
         };
-        let vault = Vault::local(&folder);
-        let created = cx.background_spawn(async move {
-            match new {
-                New::Document => vault.create_document(&path),
-                New::Folder => vault.create_folder(&path),
+        let created = cx.background_spawn({
+            let vault = vault.clone();
+            async move {
+                match new {
+                    New::Document => vault.create_document(&path),
+                    New::Folder => vault.create_folder(&path),
+                }
             }
         });
         cx.spawn(async move |app, cx| {
@@ -264,7 +284,7 @@ impl Markcenter {
             // Fails only once the window is gone.
             let _ = app.update(cx, |app, cx| {
                 // The user may have taken it off the list meanwhile.
-                if app.opened_vault() != Some(&folder) {
+                if app.opened_vault() != Some(&vault) {
                     return;
                 }
                 if new == New::Document {
@@ -290,7 +310,7 @@ impl Markcenter {
             // Fails only once the window is gone.
             let _ = window.update(cx, |_, window, cx| {
                 app.update(cx, |app, cx| {
-                    if app.layout.mode == Mode::Read {
+                    if app.mode() == Mode::Read {
                         app.set_mode(Mode::Edit, window, cx);
                     } else {
                         app.focus_source(window, cx);
@@ -309,7 +329,7 @@ impl Markcenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(vault) = self.opened_vault().map(Vault::local) else {
+        let Some(vault) = self.opened_vault().cloned() else {
             return;
         };
         let mut unsaved = BTreeSet::new();
@@ -369,15 +389,14 @@ impl Markcenter {
     }
 
     fn delete(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
-        let Some(folder) = self.opened_vault().map(ToOwned::to_owned) else {
+        let Some(vault) = self.opened_vault().cloned() else {
             return;
         };
         let taken = self.take_within(&path, cx);
-        let vault = Vault::local(&folder);
         let edited = taken.edited.iter();
         let edited: Vec<_> = edited.map(|open| open.read(cx).document.clone()).collect();
         let deleted = cx.background_spawn({
-            let path = path.clone();
+            let (vault, path) = (vault.clone(), path.clone());
             async move {
                 document::delete(&vault, &path, &drafts())?;
                 for document in edited {
@@ -393,7 +412,7 @@ impl Markcenter {
             let deleted = deleted.await;
             // Fails only once the window is gone.
             let _ = app.update_in(cx, |app, window, cx| {
-                let still_open = app.opened_vault() == Some(&folder);
+                let still_open = app.opened_vault() == Some(&vault);
                 match deleted {
                     Ok(()) if still_open => app.unmark_within(&path),
                     Ok(()) => {}
@@ -412,11 +431,11 @@ impl Markcenter {
 
     /// Those of the open Vault that were edited, at `path` or in that folder.
     fn edited_within(&self, path: &str, cx: &App) -> Vec<Entity<OpenDocument>> {
-        let vault = self.opened_vault().map(Vault::local);
+        let vault = self.opened_vault();
         let edited = self.left.iter().chain(self.open_editor()).filter(|open| {
             let open = open.read(cx);
             !open.untouched()
-                && Some(open.document.vault()) == vault.as_ref()
+                && Some(open.document.vault()) == vault
                 && is_within(open.document.path(), path)
         });
         edited.cloned().collect()

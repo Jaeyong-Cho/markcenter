@@ -10,6 +10,7 @@ mod finder;
 mod media;
 mod navigate;
 mod open;
+mod other_machine;
 mod outline;
 mod outside;
 mod panel;
@@ -21,8 +22,9 @@ mod update_button;
 mod view_mode;
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -38,6 +40,8 @@ use gpui_kit::*;
 use markcenter::draft::Drafts;
 use markcenter::language::{Language, tr};
 use markcenter::layout::{Layout, Mode, WindowSize};
+use markcenter::remote::Place;
+use markcenter::vault::{Address, Vault};
 use markcenter::vault_list::VaultList;
 
 use editor::OpenDocument;
@@ -63,8 +67,10 @@ struct Markcenter {
     /// Also names what is open.
     layout: Layout,
     vault_list: VaultList,
-    /// The folders of the Vaults, as last read.
-    vaults: Vec<PathBuf>,
+    /// Where the Vaults are, as last read.
+    vaults: Vec<Address>,
+    /// The one that `layout` names as open.
+    vault: Option<Vault>,
     /// Why the list could not be read again.
     list_problem: Option<io::Error>,
     tree: Entity<TreeState>,
@@ -137,6 +143,7 @@ impl Markcenter {
             layout,
             vault_list: vault_list(),
             vaults: Vec::new(),
+            vault: None,
             list_problem: None,
             tree,
             listing: Listing::Loading,
@@ -154,7 +161,11 @@ impl Markcenter {
             update_check: update_button::check(cx),
         };
         if let Some(opened) = opened {
-            this.open_vault(opened.vault, opened.document, cx);
+            let address = Address {
+                host: opened.host,
+                path: opened.vault,
+            };
+            this.open_vault(vault_at(address), opened.document, cx);
         }
         this.reload_vaults(cx);
         this
@@ -180,9 +191,8 @@ impl Markcenter {
     fn content(&self, cx: &Context<Self>) -> Div {
         let message = match &self.content {
             Content::Document { text, path, .. } => {
-                // There is one as long as a Document is open.
-                let vault = self.opened_vault().unwrap_or(Path::new("")).to_owned();
-                let place = (vault, path.clone());
+                let place = (self.opened_vault().cloned(), path.clone());
+                let read_only = self.is_read_only();
                 let app = cx.weak_entity();
                 let tasks = app.clone();
                 return div().flex_1().min_h_0().child(
@@ -193,16 +203,19 @@ impl Markcenter {
                             callout::surfaces(MarkdownExtensions::default().raw_html(false))
                                 .plugin(HeadingLink(app.clone())),
                         )
-                        .image_source(move |url| media::image(&place.0, &place.1, url))
+                        .image_source(move |url| media::image(place.0.as_ref(), &place.1, url))
                         .on_link_click(move |url, event, window, cx| {
                             if !event.is_right_click() {
                                 // Fails only once the window is gone.
                                 let _ = app.update(cx, |app, cx| app.follow_link(url, window, cx));
                             }
                         })
-                        .on_task_toggle(move |task, window, cx| {
-                            // Fails only once the window is gone.
-                            let _ = tasks.update(cx, |app, cx| app.check_task(task, window, cx));
+                        .when(!read_only, |view| {
+                            view.on_task_toggle(move |task, window, cx| {
+                                // Fails only once the window is gone.
+                                let _ =
+                                    tasks.update(cx, |app, cx| app.check_task(task, window, cx));
+                            })
                         })
                         .px_8()
                         .py_4(),
@@ -237,11 +250,11 @@ impl Markcenter {
                         .small()
                         .icon(IconName::ExternalLink)
                         .label(tr("Open in the default app", "기본 앱으로 열기"))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             if let Some((vault, document)) =
                                 this.opened_vault().zip(this.opened_document())
                             {
-                                cx.open_with_system(&vault.join(document));
+                                media::open_file(vault.clone(), document.into(), window, cx);
                             }
                         })),
                 )
@@ -249,15 +262,25 @@ impl Markcenter {
             .when(
                 self.vaults.is_empty() && self.list_problem.is_none(),
                 |message| {
-                    message.child(
-                        Button::new("add-vault")
-                            .small()
-                            .icon(IconName::FolderPlus)
-                            .label(tr("Add a vault…", "Vault 추가…"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_vault(window, cx)),
-                            ),
-                    )
+                    message
+                        .child(
+                            Button::new("add-vault")
+                                .small()
+                                .icon(IconName::FolderPlus)
+                                .label(tr("Add a vault…", "Vault 추가…"))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.add_vault(window, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("add-vault-ssh")
+                                .small()
+                                .icon(IconName::Server)
+                                .label(other_machine::add_label())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ask_for_other_machine(window, cx);
+                                })),
+                        )
                 },
             )
     }
@@ -282,6 +305,25 @@ fn layout_file() -> Option<PathBuf> {
 fn drafts() -> Drafts {
     let folder = dirs::data_local_dir().unwrap_or_default();
     Drafts::new(folder.join("markcenter").join("drafts"))
+}
+
+/// Where the app keeps the copies of what is on other Machines.
+fn copies() -> PathBuf {
+    let folder = dirs::data_local_dir().unwrap_or_default();
+    folder.join("markcenter").join("copies")
+}
+
+fn vault_at(address: Address) -> Vault {
+    match address.host {
+        None => Vault::local(address.path),
+        Some(host) => Vault::remote(Place {
+            host,
+            path: address.path.to_string_lossy().into_owned(),
+            ssh: "ssh".into(),
+            timeout: Duration::from_secs(30),
+            copies: copies(),
+        }),
+    }
 }
 
 /// Where the user finds the list of Vaults: `markcenter/config.toml` in `~/Library/Application
@@ -355,6 +397,7 @@ impl Render for Markcenter {
                     .on_click(cx.listener(|this, _, _, cx| this.switch_language(cx))),
             )
             .child(div().flex_1())
+            .children(self.read_only_note(cx))
             .children(self.save_status(cx))
             .children(self.mode_buttons(cx))
             .children(self.update_button(cx))
@@ -409,6 +452,7 @@ impl Render for Markcenter {
                     .min_w_0()
                     .child(toolbar)
                     .children(self.update_problem(cx))
+                    .children(self.connection_problem(cx))
                     .children(self.save_problem(cx))
                     .children(self.find_bar(cx))
                     .child(self.compared(cx).unwrap_or(shown)),
@@ -477,7 +521,7 @@ fn main() {
                 });
                 on_key::<ReadOrEdit>(&app, window, cx, |app, window, cx| {
                     app.update(cx, |app, cx| {
-                        let mode = match app.layout.mode {
+                        let mode = match app.mode() {
                             Mode::Read => Mode::Edit,
                             Mode::Edit | Mode::Both => Mode::Read,
                         };
@@ -486,7 +530,7 @@ fn main() {
                 });
                 on_key::<ShowBoth>(&app, window, cx, |app, window, cx| {
                     app.update(cx, |app, cx| {
-                        let mode = match app.layout.mode {
+                        let mode = match app.mode() {
                             Mode::Read | Mode::Edit => Mode::Both,
                             Mode::Both => Mode::Edit,
                         };

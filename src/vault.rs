@@ -5,21 +5,47 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
 
 use ignore::{DirEntry, WalkBuilder};
+use serde::{Deserialize, Serialize};
 
+use crate::language::tr;
+use crate::remote::{Place, Remote};
 use crate::search::comparable;
 
 /// The longest Document the app shows. A longer one is slow to lay out.
-const MAX_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 
 /// A folder that the user has registered, with the Documents below it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
-    folder: PathBuf,
+    machine: Machine,
     trash: Trash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Machine {
+    /// This computer, with the folder of the Vault.
+    This(PathBuf),
+    Other(Arc<Remote>),
+}
+
+/// Where a Vault is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    /// The Machine, as the user's SSH configuration names it. `None` for this computer.
+    pub host: Option<String>,
+    /// The folder. On another Machine it may start with `~/`.
+    pub path: PathBuf,
+}
+
+impl From<PathBuf> for Address {
+    /// On this computer.
+    fn from(path: PathBuf) -> Self {
+        Self { host: None, path }
+    }
 }
 
 /// Where what is deleted goes.
@@ -91,7 +117,15 @@ impl Vault {
     /// The Vault in a folder of this computer.
     pub fn local(folder: impl Into<PathBuf>) -> Self {
         Self {
-            folder: folder.into(),
+            machine: Machine::This(folder.into()),
+            trash: Trash::System,
+        }
+    }
+
+    /// The Vault in a folder of another Machine. It cannot be changed yet.
+    pub fn remote(place: Place) -> Self {
+        Self {
+            machine: Machine::Other(Arc::new(Remote::new(place))),
             trash: Trash::System,
         }
     }
@@ -102,34 +136,111 @@ impl Vault {
 
     /// What tells it from every other Vault, also after a restart of the app.
     pub fn id(&self) -> String {
-        self.folder.display().to_string()
+        match &self.machine {
+            Machine::This(folder) => folder.display().to_string(),
+            Machine::Other(remote) => remote.id(),
+        }
     }
 
-    /// Every folder and Document that is neither hidden nor ignored by git, each folder followed by what it holds: its folders, then its
-    /// Documents, by name.
+    pub fn address(&self) -> Address {
+        match &self.machine {
+            Machine::This(folder) => folder.clone().into(),
+            Machine::Other(remote) => Address {
+                host: Some(remote.host().into()),
+                path: remote.path().into(),
+            },
+        }
+    }
+
+    /// The name of the other Machine that the Vault is on.
+    pub fn host(&self) -> Option<&str> {
+        match &self.machine {
+            Machine::This(_) => None,
+            Machine::Other(remote) => Some(remote.host()),
+        }
+    }
+
+    /// Where the file at `path` is on this computer. For a Vault on another Machine that is where
+    /// `fetch` puts the copy.
+    pub fn file(&self, path: &str) -> PathBuf {
+        match &self.machine {
+            Machine::This(folder) => folder.join(path),
+            Machine::Other(remote) => remote.copy(path),
+        }
+    }
+
+    /// Like `file`, once the file is there as it is now. Waits for the other Machine when it takes
+    /// that. When that cannot be reached, an earlier copy will do.
+    pub fn fetch(&self, path: &str) -> io::Result<PathBuf> {
+        match &self.machine {
+            Machine::This(folder) => {
+                let file = folder.join(path);
+                fs::metadata(&file).map(|_| file)
+            }
+            Machine::Other(remote) => remote.fetch(path),
+        }
+    }
+
+    /// Whether a file is at `path`. On another Machine one that is hidden or ignored by git is not
+    /// found either, since this never waits.
+    pub fn find(&self, path: &str) -> io::Result<()> {
+        match &self.machine {
+            Machine::This(folder) => folder.join(path).metadata().map(|_| ()),
+            Machine::Other(remote) if remote.lists(path) => Ok(()),
+            Machine::Other(_) => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    /// The folder on this computer, to change something in it.
+    fn folder(&self) -> io::Result<&Path> {
+        match &self.machine {
+            Machine::This(folder) => Ok(folder),
+            Machine::Other(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                tr(
+                    "A vault on another machine can only be read for now.",
+                    "다른 컴퓨터의 Vault는 아직 읽기만 할 수 있습니다.",
+                ),
+            )),
+        }
+    }
+
+    /// Every folder and Document that is neither hidden nor ignored by git, each folder followed by
+    /// what it holds: its folders, then its Documents, by name. Of a Vault on another Machine, as it
+    /// was last seen, if it ever was.
     pub fn entries(&self) -> io::Result<Vec<Entry>> {
+        let folder = match &self.machine {
+            Machine::This(folder) => folder,
+            Machine::Other(remote) => {
+                let state = remote.last_state().map_or_else(|| remote.state(), Ok)?;
+                return Ok(state.entries);
+            }
+        };
         // The walk reports a folder that it cannot read and goes on, also when that is the Vault.
-        fs::read_dir(&self.folder)?;
-        let mut entries: Vec<Entry> = self
-            .walk()
+        fs::read_dir(folder)?;
+        let mut entries: Vec<Entry> = walk(folder)
             .build()
-            .filter_map(|found| self.entry(&found.ok()?))
+            .filter_map(|found| entry(folder, &found.ok()?))
             .collect();
         entries.sort_by_cached_key(Entry::place);
         Ok(entries)
     }
 
     /// The `entries`, and what tells whether a file changed, for every file that is neither hidden
-    /// nor ignored by git.
+    /// nor ignored by git. Copies the Documents that changed on another Machine.
     pub(crate) fn state(&self) -> io::Result<State> {
-        fs::read_dir(&self.folder)?;
+        let folder = match &self.machine {
+            Machine::This(folder) => folder,
+            Machine::Other(remote) => return remote.state(),
+        };
+        fs::read_dir(folder)?;
         let mut state = State::default();
-        for found in self.walk().build().flatten() {
-            state.entries.extend(self.entry(&found));
+        for found in walk(folder).build().flatten() {
+            state.entries.extend(entry(folder, &found));
             // Of what a symlink leads to. It may be gone by now.
             if let Ok(file) = fs::metadata(found.path())
                 && file.is_file()
-                && let Some(path) = self.relative(found.path())
+                && let Some(path) = relative(folder, found.path())
             {
                 state.files.insert(path, Stamp::of(&file));
             }
@@ -138,8 +249,20 @@ impl Vault {
         Ok(state)
     }
 
-    pub(crate) fn folder(&self) -> &Path {
-        &self.folder
+    /// What is known of a Vault on another Machine before it is looked at.
+    pub(crate) fn last_state(&self) -> Option<State> {
+        match &self.machine {
+            Machine::This(_) => None,
+            Machine::Other(remote) => remote.last_state(),
+        }
+    }
+
+    /// The folder in which the system can tell of changes.
+    pub(crate) fn watchable(&self) -> Option<&Path> {
+        match &self.machine {
+            Machine::This(folder) => Some(folder),
+            Machine::Other(_) => None,
+        }
     }
 
     /// The paths of the Documents among the `entries`.
@@ -154,7 +277,13 @@ impl Vault {
     /// The text of the Document at a path that `entries` gives. `None` when the app cannot show it:
     /// it is no UTF-8 or too long.
     pub fn read(&self, document: &str) -> io::Result<Option<String>> {
-        let file = self.folder.join(document);
+        let file = match &self.machine {
+            Machine::This(folder) => folder.join(document),
+            Machine::Other(remote) => match remote.document(document)? {
+                Some(copy) => copy,
+                None => return Ok(None),
+            },
+        };
         if fs::metadata(&file)?.len() > MAX_BYTES {
             return Ok(None);
         }
@@ -164,9 +293,10 @@ impl Vault {
     /// Saves `text` as the Document, but only while that still holds `base`, its text as last read.
     /// The file is replaced at once, so that it is never half written.
     pub fn save(&self, document: &str, base: &str, text: &str) -> Result<(), SaveError> {
+        let folder = self.folder()?;
         // Where a symlink leads to, so that it stays one.
-        let file = match self.folder.join(document).canonicalize() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound && self.folder.is_dir() => {
+        let file = match folder.join(document).canonicalize() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && folder.is_dir() => {
                 return Err(SaveError::Changed);
             }
             found => found?,
@@ -195,9 +325,10 @@ impl Vault {
     /// Writes `text` as a Document that was deleted outside the app, with the folders it was in.
     /// `Changed` when there is one again.
     pub fn restore(&self, document: &str, text: &str) -> Result<(), SaveError> {
+        let folder = self.folder()?;
         // Else it would create the folder of a Vault that is gone.
-        fs::read_dir(&self.folder)?;
-        let file = self.folder.join(document);
+        fs::read_dir(folder)?;
+        let file = folder.join(document);
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -250,16 +381,17 @@ impl Vault {
         folder: bool,
         created: &mut Vec<PathBuf>,
     ) -> Result<String, CreateError> {
+        let vault = self.folder()?;
         // One by one, so that the folder of a Vault that is gone is not created.
         for (slash, _) in path.match_indices('/') {
-            let parent = self.folder.join(&path[..slash]);
+            let parent = vault.join(&path[..slash]);
             match fs::create_dir(&parent) {
                 Ok(()) => created.push(parent),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        let new = self.folder.join(path);
+        let new = vault.join(path);
         // Both fail when something has the name, by the rules of the disk.
         let result = if folder {
             fs::create_dir(&new)
@@ -277,33 +409,12 @@ impl Vault {
         }
         created.push(new);
         // Only now, since the rules of git tell files from folders.
-        self.listed(path).ok_or(CreateError::Ignored)
-    }
-
-    /// What `entries` calls the item at `path`. `None` when it leaves it out.
-    fn listed(&self, path: &str) -> Option<String> {
-        let sought = comparable(path);
-        let (folder, target) = (self.folder.clone(), PathBuf::from(&sought));
-        let on_the_way = move |found: &DirEntry| {
-            let found = found.path().strip_prefix(&folder).ok();
-            let found = found.and_then(Path::to_str);
-            found.is_some_and(|found| target.starts_with(comparable(found)))
-        };
-        let found: Vec<String> = self
-            .walk()
-            .filter_entry(on_the_way)
-            .build()
-            .filter_map(|found| Some(self.entry(&found.ok()?)?.path))
-            .filter(|found| comparable(found) == sought)
-            .collect();
-        // On some disks several differ only in case.
-        let exact = found.iter().find(|found| *found == path);
-        exact.or(found.first()).cloned()
+        listed(vault, path).ok_or(CreateError::Ignored)
     }
 
     /// Moves the Document or folder at `path` to the trash, with all that is in it.
     pub fn delete(&self, path: &str) -> io::Result<()> {
-        let item = self.folder.join(path);
+        let item = self.folder()?.join(path);
         match &self.trash {
             Trash::System => move_to_trash(&item),
             Trash::Folder(trash) => {
@@ -312,32 +423,52 @@ impl Vault {
             }
         }
     }
+}
 
-    /// `None` for what a Vault does not show, the Vault's own folder included.
-    fn entry(&self, found: &DirEntry) -> Option<Entry> {
-        // That of a symlink itself, so that one to a folder is none.
-        let folder = found.file_type()?.is_dir();
-        let found = found.path();
-        if !folder && !(is_document(found) && found.is_file()) {
-            return None;
-        }
-        let path = self.relative(found)?;
-        (!path.is_empty()).then_some(Entry { path, folder })
-    }
+/// What `entries` calls the item at `path`. `None` when it leaves it out.
+fn listed(vault: &Path, path: &str) -> Option<String> {
+    let sought = comparable(path);
+    let (folder, target) = (vault.to_owned(), PathBuf::from(&sought));
+    let on_the_way = move |found: &DirEntry| {
+        let found = found.path().strip_prefix(&folder).ok();
+        let found = found.and_then(Path::to_str);
+        found.is_some_and(|found| target.starts_with(comparable(found)))
+    };
+    let found: Vec<String> = walk(vault)
+        .filter_entry(on_the_way)
+        .build()
+        .filter_map(|found| Some(entry(vault, &found.ok()?)?.path))
+        .filter(|found| comparable(found) == sought)
+        .collect();
+    // On some disks several differ only in case.
+    let exact = found.iter().find(|found| *found == path);
+    exact.or(found.first()).cloned()
+}
 
-    /// The path of `found` as `Entry::path` is.
-    fn relative(&self, found: &Path) -> Option<String> {
-        let parts = found.strip_prefix(&self.folder).ok()?.iter();
-        let parts: Option<Vec<&str>> = parts.map(|part| part.to_str()).collect();
-        Some(parts?.join("/"))
+/// `None` for what a Vault does not show, the Vault's own folder included.
+fn entry(vault: &Path, found: &DirEntry) -> Option<Entry> {
+    // That of a symlink itself, so that one to a folder is none.
+    let folder = found.file_type()?.is_dir();
+    let found = found.path();
+    if !folder && !(is_document(found) && found.is_file()) {
+        return None;
     }
+    let path = relative(vault, found)?;
+    (!path.is_empty()).then_some(Entry { path, folder })
+}
 
-    fn walk(&self) -> WalkBuilder {
-        let mut walk = WalkBuilder::new(&self.folder);
-        // For other programs than git.
-        walk.ignore(false);
-        walk
-    }
+/// The path of `found` in the `vault`, as `Entry::path` is.
+fn relative(vault: &Path, found: &Path) -> Option<String> {
+    let parts = found.strip_prefix(vault).ok()?.iter();
+    let parts: Option<Vec<&str>> = parts.map(|part| part.to_str()).collect();
+    Some(parts?.join("/"))
+}
+
+fn walk(vault: &Path) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(vault);
+    // For other programs than git.
+    walk.ignore(false);
+    walk
 }
 
 /// A Vault at one moment.
@@ -348,24 +479,35 @@ pub(crate) struct State {
     pub files: BTreeMap<String, Stamp>,
 }
 
-/// Differs once a file was written or replaced.
-#[derive(PartialEq, Eq)]
-pub(crate) struct Stamp {
-    length: u64,
-    modified: Option<SystemTime>,
-    /// That of the file itself, for one that is replaced by another as old and as long.
-    #[cfg(unix)]
-    inode: u64,
+impl State {
+    pub fn new(mut entries: Vec<Entry>, files: BTreeMap<String, Stamp>) -> Self {
+        entries.sort_by_cached_key(Entry::place);
+        Self { entries, files }
+    }
+}
+
+/// Differs once a file was written or replaced. Starts with the length of the file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stamp(String);
+
+impl From<String> for Stamp {
+    fn from(stamp: String) -> Self {
+        Self(stamp)
+    }
 }
 
 impl Stamp {
     fn of(file: &Metadata) -> Self {
-        Self {
-            length: file.len(),
-            modified: file.modified().ok(),
-            #[cfg(unix)]
-            inode: std::os::unix::fs::MetadataExt::ino(file),
-        }
+        // That of the file itself, for one that is replaced by another as old and as long.
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(file);
+        #[cfg(not(unix))]
+        let inode = "";
+        Self(format!("{} {:?} {inode}", file.len(), file.modified().ok()))
+    }
+
+    pub fn length(&self) -> Option<u64> {
+        self.0.split(' ').next()?.parse().ok()
     }
 }
 
@@ -433,7 +575,7 @@ fn move_to_trash(item: &Path) -> io::Result<()> {
 }
 
 /// Whether macOS, Linux and Windows all allow the `name`, and a Vault shows it.
-fn check_name(name: &str) -> Result<(), BadName> {
+pub(crate) fn check_name(name: &str) -> Result<(), BadName> {
     /// In bytes, as Linux counts. The others allow no less.
     const MAX_LENGTH: usize = 255;
     if name.is_empty() {

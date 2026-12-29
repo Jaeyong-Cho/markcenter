@@ -163,7 +163,7 @@ impl Markcenter {
     /// What to read next, and what is known so far.
     fn next_files(&mut self) -> Option<(Vault, Vec<String>, Option<Arc<Index>>)> {
         let files = mem::take(&mut self.outline.files);
-        let vault = self.opened_vault().map(Vault::local);
+        let vault = self.opened_vault().cloned();
         let next = vault.filter(|_| !files.is_empty() || self.outline.index.is_none());
         if next.is_none() {
             // Not dropped: this runs in it.

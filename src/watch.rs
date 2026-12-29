@@ -10,14 +10,18 @@ use std::time::{Duration, Instant};
 
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
+use crate::remote::Problem;
 use crate::vault::{Entry, State, Vault};
 
 /// How long nothing happens before the Vault is looked at: programs save in several steps.
 const PAUSE: Duration = Duration::from_millis(100);
 /// How long a program that never pauses can put that off.
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
-/// How often to look where the system does not tell of changes, as on some network drives.
+/// How often to look where the system does not tell of changes, as on another Machine and on some
+/// network drives.
 const POLL: Duration = Duration::from_secs(5);
+/// The same after another Machine refused the user, which may lock out who tries too often.
+const LONG_POLL: Duration = Duration::from_secs(60);
 
 /// What changed since the last report. The first one holds everything.
 ///
@@ -59,6 +63,9 @@ impl Drop for Watch {
 
 /// Gives every change in the `vault` to `report`, on a thread of its own. An error says that the
 /// Vault cannot be read. After one, the next report holds everything again.
+///
+/// One on another Machine is first reported as it was last seen. After an error, its next report
+/// holds what changed meanwhile, or nothing.
 pub fn watch(vault: Vault, report: impl FnMut(io::Result<Changes>) + Send + 'static) -> Watch {
     let (send, messages) = channel();
     let watch = Watch(send.clone());
@@ -74,18 +81,27 @@ fn run(
 ) {
     let mut system = None;
     // `None` as long as nothing was reported, or only an error.
-    let mut last: Option<State> = None;
-    let mut failed = false;
+    let mut last = vault.last_state();
+    if let Some(last) = &last {
+        report(Ok(changes(None, last)));
+    }
+    let mut failed = None;
     loop {
         // Before the look, so that nothing falls in between.
-        if system.is_none() {
-            system = notify_of(vault.folder(), send.clone()).ok();
+        if system.is_none()
+            && let Some(folder) = vault.watchable()
+        {
+            system = notify_of(folder, send.clone()).ok();
         }
+        let mut pause = POLL;
         match vault.state() {
             Ok(state) => {
-                failed = false;
+                let mended = failed.take().is_some();
                 let changes = changes(last.as_ref(), &state);
-                let news = last.is_none() || changes.entries.is_some() || !changes.files.is_empty();
+                let news = mended
+                    || last.is_none()
+                    || changes.entries.is_some()
+                    || !changes.files.is_empty();
                 last = Some(state);
                 if news {
                     report(Ok(changes));
@@ -94,25 +110,32 @@ fn run(
             Err(error) => {
                 // It may stay with a folder that is gone when there is a new one.
                 system = None;
-                last = None;
-                if !failed {
+                if vault.watchable().is_some() {
+                    last = None;
+                }
+                if Problem::of(&error).is_some_and(Problem::lasts) {
+                    pause = LONG_POLL;
+                }
+                let why = error.to_string();
+                if failed.as_ref() != Some(&why) {
                     report(Err(error));
                 }
-                failed = true;
+                failed = Some(why);
             }
         }
-        if !wait(messages, last.as_ref(), system.is_none()) {
+        let poll = system.is_none().then_some(pause);
+        if !wait(messages, last.as_ref(), poll) {
             return;
         }
     }
 }
 
-/// Waits until it is time to look at the Vault, which was in the state `last`. `false` when it is
+/// Waits until it is time to look at the Vault, which was in the state `last`, at most for `poll`. `false` when it is
 /// time to stop.
-fn wait(messages: &Receiver<Message>, last: Option<&State>, poll: bool) -> bool {
-    let poll_at = Instant::now() + POLL;
+fn wait(messages: &Receiver<Message>, last: Option<&State>, poll: Option<Duration>) -> bool {
+    let poll_at = poll.map(|poll| Instant::now() + poll);
     loop {
-        let message = if poll {
+        let message = if let Some(poll_at) = poll_at {
             messages.recv_timeout(poll_at.saturating_duration_since(Instant::now()))
         } else {
             messages.recv().map_err(RecvTimeoutError::from)

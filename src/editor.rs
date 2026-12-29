@@ -586,7 +586,7 @@ impl Markcenter {
 
     /// The source of the open Document, when that is what to show.
     pub fn source(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
-        if self.layout.mode == Mode::Read {
+        if self.mode() == Mode::Read {
             return None;
         }
         let document = self.open_editor()?.clone();
@@ -616,7 +616,7 @@ impl Markcenter {
     /// Whether the open Document has changes that are not saved.
     pub fn save_status(&self, cx: &Context<Self>) -> Option<Div> {
         let document = self.open_editor()?.read(cx);
-        if self.layout.mode == Mode::Read && document.untouched() {
+        if self.mode() == Mode::Read && document.untouched() {
             return None;
         }
         let theme = cx.theme();

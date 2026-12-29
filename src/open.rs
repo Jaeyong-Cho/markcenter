@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::io;
 use std::iter::Peekable;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::{
     WindowExt as _,
+    button::ButtonVariant,
     notification::Notification,
     text::TextViewState,
     tree::{TreeItem, TreeState},
@@ -16,7 +16,8 @@ use gpui_kit::*;
 use markcenter::document::Document;
 use markcenter::language::tr;
 use markcenter::layout::Opened;
-use markcenter::vault::{Entry, Vault};
+use markcenter::remote;
+use markcenter::vault::{Address, Entry, Vault};
 use markcenter::view_text::ViewText;
 
 use crate::editor::OpenDocument;
@@ -24,7 +25,7 @@ use crate::navigate::{Navigation, Position};
 use crate::outline::Outline;
 use crate::outside::Outside;
 use crate::view_mode::ViewUpdate;
-use crate::{Markcenter, drafts, media};
+use crate::{Markcenter, copies, drafts, media, vault_at};
 
 /// How far the tree of the open Vault is.
 pub enum Listing {
@@ -60,21 +61,43 @@ impl Markcenter {
             Ok(vaults) => {
                 self.vaults = vaults;
                 self.list_problem = None;
-                let open = self.opened_vault();
-                if !self.vaults.iter().any(|vault| Some(&**vault) == open) {
+                let open = self.opened_vault().map(Vault::address);
+                if !self.vaults.iter().any(|vault| Some(vault) == open.as_ref()) {
                     match self.vaults.first().cloned() {
-                        Some(vault) => self.open_vault(vault, None, cx),
+                        Some(vault) => self.open_vault(vault_at(vault), None, cx),
                         None => self.close_vault(cx),
                     }
                 }
+                self.forget_copies(cx);
             }
             Err(error) => self.list_problem = Some(error),
         }
         cx.notify();
     }
 
-    pub fn opened_vault(&self) -> Option<&Path> {
-        Some(&self.layout.opened.as_ref()?.vault)
+    /// Deletes the copies of the Vaults that are no longer on the list.
+    fn forget_copies(&self, cx: &mut Context<Self>) {
+        let listed = self.vaults.clone();
+        cx.background_spawn(async move {
+            let listed = listed
+                .iter()
+                .filter_map(|vault| Some((vault.host.as_deref()?, vault.path.to_str()?)));
+            if let Err(error) = remote::forget_others(&copies(), listed) {
+                eprintln!("{}: {error}", copies().display());
+            }
+        })
+        .detach();
+    }
+
+    pub fn opened_vault(&self) -> Option<&Vault> {
+        self.vault.as_ref()
+    }
+
+    /// Whether the open Vault can only be read, as those on other Machines for now.
+    pub fn is_read_only(&self) -> bool {
+        self.vault
+            .as_ref()
+            .is_some_and(|vault| vault.host().is_some())
     }
 
     pub fn opened_document(&self) -> Option<&str> {
@@ -83,6 +106,7 @@ impl Markcenter {
 
     fn close_vault(&mut self, cx: &mut Context<Self>) {
         self.layout.opened = None;
+        self.vault = None;
         self.set_content(Content::Nothing, cx);
         self.navigation = Navigation::default();
         self.outline = Outline::default();
@@ -93,30 +117,28 @@ impl Markcenter {
         cx.notify();
     }
 
-    /// Opens the Vault in `folder`, and the `document` in it.
-    pub fn open_vault(
-        &mut self,
-        folder: PathBuf,
-        document: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Opens the `vault`, and the `document` in it.
+    pub fn open_vault(&mut self, vault: Vault, document: Option<String>, cx: &mut Context<Self>) {
         self.close_vault(cx);
+        let Address { host, path } = vault.address();
         self.layout.opened = Some(Opened {
-            vault: folder.clone(),
+            host,
+            vault: path,
             document: None,
         });
+        self.vault = Some(vault.clone());
         if let Some(document) = document {
             self.open_document(document, cx);
         }
-        self.watch_vault(Vault::local(folder), cx);
+        self.watch_vault(vault, cx);
     }
 
     /// Lists the open Vault again, and shows the item at the path `show` in the tree.
     pub fn refresh(&mut self, show: Option<String>, cx: &mut Context<Self>) {
-        let Some(vault) = self.opened_vault().map(Vault::local) else {
+        let Some(vault) = self.opened_vault().cloned() else {
             return;
         };
-        let entries = cx.background_spawn(async move { vault.entries() });
+        let entries = cx.background_spawn(smol::unblock(move || vault.entries()));
         self.list(entries, show, cx);
     }
 
@@ -159,12 +181,11 @@ impl Markcenter {
 
     /// Reads the Document at `path`. Where to go in it is set before, in `navigation`.
     pub fn read_document(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(opened) = &mut self.layout.opened else {
+        let (Some(opened), Some(vault)) = (&mut self.layout.opened, self.vault.clone()) else {
             return;
         };
         opened.document = Some(path.clone());
         self.navigation.start_reading();
-        let vault = Vault::local(&opened.vault);
         // The file may not have its changes yet.
         let edited = self.left.iter().chain(self.open_editor()).find(|open| {
             let open = open.read(cx);
@@ -186,7 +207,9 @@ impl Markcenter {
             async move {
                 let document = match known {
                     Some(document) => document,
-                    None => match Document::open(vault, path, drafts)? {
+                    // It may have to come from another Machine.
+                    None => match smol::unblock(move || Document::open(vault, path, drafts)).await?
+                    {
                         Some(document) => Arc::new(document),
                         None => return Ok(None),
                     },
@@ -268,13 +291,10 @@ impl Markcenter {
             };
             // Fails only once the window is gone.
             let _ = this.update_in(cx, |this, window, cx| {
-                let added = folder.and_then(|folder| {
-                    this.vault_list.add(&folder)?;
-                    Ok(folder)
-                });
+                let added = folder.and_then(|folder| this.vault_list.add(&folder.into()));
                 match added {
-                    Ok(folder) => {
-                        this.open_vault(folder, None, cx);
+                    Ok(added) => {
+                        this.open_vault(vault_at(added), None, cx);
                         this.reload_vaults(cx);
                     }
                     Err(error) => notify(
@@ -289,21 +309,67 @@ impl Markcenter {
         .detach();
     }
 
-    /// Takes the open Vault off the list. Its files stay.
-    pub fn remove_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = self.opened_vault() else {
+    /// Takes the open Vault off the list. Its files stay. Asks before when Drafts of it are kept.
+    pub fn ask_to_remove_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What was just typed is kept only after a pause.
+        self.keep_all(cx);
+        let Some(vault) = self.opened_vault() else {
             return;
         };
-        match self.vault_list.remove(folder) {
+        let documents = match drafts().documents(&vault.id()) {
+            Ok(documents) => documents,
+            Err(error) => {
+                notify(not_removed(), &error, window, cx);
+                return;
+            }
+        };
+        let address = vault.address();
+        if documents.is_empty() {
+            self.remove_vault(&address, window, cx);
+            return;
+        }
+        let documents = documents.join(", ");
+        let app = cx.entity();
+        window.close_all_dialogs(cx);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (app, address) = (app.clone(), address.clone());
+            dialog
+                .confirm()
+                .title(tr(
+                    "Remove a vault with unsaved changes?",
+                    "저장하지 않은 변경이 있는 Vault를 뺄까요?",
+                ))
+                .description(tr(
+                    format!(
+                        "These documents have changes that are not in the vault: {documents}. The \
+                         changes stay on this computer, and are there again once you add the \
+                         vault again."
+                    ),
+                    format!(
+                        "Vault에 저장하지 않은 변경이 있는 문서: {documents}. 변경은 이 컴퓨터에 \
+                         남아 있고, Vault를 다시 추가하면 다시 보입니다."
+                    ),
+                ))
+                .ok_text(tr("Remove", "빼기"))
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text(tr("Cancel", "취소"))
+                .on_ok(move |_, window, cx| {
+                    app.update(cx, |app, cx| app.remove_vault(&address, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn remove_vault(&mut self, vault: &Address, window: &mut Window, cx: &mut Context<Self>) {
+        match self.vault_list.remove(vault) {
             Ok(()) => self.reload_vaults(cx),
-            Err(error) => notify(
-                tr("The vault was not removed.", "Vault를 빼지 못했습니다."),
-                &error,
-                window,
-                cx,
-            ),
+            Err(error) => notify(not_removed(), &error, window, cx),
         }
     }
+}
+
+fn not_removed() -> &'static str {
+    tr("The vault was not removed.", "Vault를 빼지 못했습니다.")
 }
 
 /// Selects the Document at `path` in the tree, and shows it there.
