@@ -25,6 +25,7 @@ use crate::Markcenter;
 use crate::navigate::Position;
 use crate::open::{Content, notify};
 use crate::problem::problem;
+use crate::typing;
 
 /// How long the user stops typing before a save.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -107,7 +108,7 @@ impl OpenDocument {
         Some(self.document.from_source(editor.cursor()))
     }
 
-    fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
+    pub fn editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorState> {
         if let Some(editor) = &self.editor {
             return editor.clone();
         }
@@ -351,8 +352,9 @@ impl Markcenter {
         }
         let document = self.open_editor()?.clone();
         let editor = document.update(cx, |document, cx| document.editor(window, cx));
+        let field = div().flex_1().min_h_0().px_5().py_2();
         Some(
-            div().flex_1().min_h_0().px_5().py_2().child(
+            typing::with_keys(field, &editor).child(
                 Editor::new(&editor)
                     // Has the background of the window.
                     .appearance(false)

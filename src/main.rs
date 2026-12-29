@@ -3,6 +3,7 @@
 
 mod callout;
 mod editor;
+mod find_bar;
 mod finder;
 mod media;
 mod navigate;
@@ -11,6 +12,7 @@ mod panel;
 mod problem;
 mod sidebar;
 mod theme;
+mod typing;
 mod update_button;
 
 use std::io;
@@ -34,6 +36,7 @@ use markcenter::layout::{Layout, WindowSize};
 use markcenter::vault_list::VaultList;
 
 use editor::{Mode, OpenDocument};
+use find_bar::FindBar;
 use finder::FindBy;
 use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
@@ -62,6 +65,7 @@ struct Markcenter {
     /// To tell the user what happens in the background.
     window: AnyWindowHandle,
     navigation: Navigation,
+    find_bar: Option<FindBar>,
     /// Replacing one of these stops it.
     walk: Task<()>,
     reading: Task<()>,
@@ -128,6 +132,7 @@ impl Markcenter {
             left: Vec::new(),
             window: window.window_handle(),
             navigation: Navigation::default(),
+            find_bar: None,
             walk: Task::ready(()),
             reading: Task::ready(()),
             update: Update::None,
@@ -164,6 +169,7 @@ impl Markcenter {
                 let vault = self.opened_vault().unwrap_or(Path::new("")).to_owned();
                 let place = (vault, path.clone());
                 let app = cx.weak_entity();
+                let tasks = app.clone();
                 return div().flex_1().min_h_0().child(
                     TextView::new(text)
                         .scrollable(true)
@@ -178,6 +184,10 @@ impl Markcenter {
                                 // Fails only once the window is gone.
                                 let _ = app.update(cx, |app, cx| app.follow_link(url, window, cx));
                             }
+                        })
+                        .on_task_toggle(move |task, window, cx| {
+                            // Fails only once the window is gone.
+                            let _ = tasks.update(cx, |app, cx| app.check_task(task, window, cx));
                         })
                         .px_8()
                         .py_4(),
@@ -382,6 +392,7 @@ impl Render for Markcenter {
                     .child(toolbar)
                     .children(self.update_problem(cx))
                     .children(self.save_problem(cx))
+                    .children(self.find_bar(cx))
                     .child(source.unwrap_or_else(|| self.content(cx))),
             )
             .children(panel::right(self.layout.right, cx))
@@ -446,6 +457,8 @@ fn main() {
                     }
                 });
                 navigate::bind_keys(&app, cx);
+                find_bar::bind_keys(&app, window, cx);
+                typing::bind_keys(cx);
                 app
             })
             .detach_and_log_err(cx);

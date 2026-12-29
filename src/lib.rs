@@ -1,3 +1,4 @@
+pub mod assist;
 pub mod document;
 pub mod draft;
 pub mod heading;

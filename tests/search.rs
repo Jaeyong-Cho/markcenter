@@ -133,3 +133,25 @@ fn a_long_line_is_cut_around_its_match() {
     assert!(line.text.chars().count() <= 300);
     assert!(text[line.at..].starts_with("needle"));
 }
+
+#[track_caller]
+fn found_within<'a>(text: &'a str, query: &str) -> Vec<&'a str> {
+    let found = Query::new(query).within(text);
+    found.into_iter().map(|range| &text[range]).collect()
+}
+
+#[test]
+fn every_match_in_a_text_is_found() {
+    assert_eq!(Query::new("가").within("가나\n다가"), [0..3, 10..13]);
+    assert_eq!(found_within("Ab aB b", "ab"), ["Ab", "aB"]);
+    assert_eq!(found_within("aaa", "aa"), ["aa"]);
+    assert_eq!(found_within("a b", "c"), [""; 0]);
+    assert_eq!(found_within("a b", " "), [""; 0]);
+    // Composed in one of them only.
+    let parts = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
+    assert_eq!(found_within(parts, "글"), [&parts[9..]]);
+    assert_eq!(found_within("한글", parts), ["한글"]);
+    // Longer in lower case.
+    assert_eq!(found_within("İa", "a"), ["a"]);
+    assert_eq!(found_within("İa", "i"), ["İ"]);
+}
