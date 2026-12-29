@@ -175,6 +175,11 @@ impl ViewText {
         Some((row, self.blocks[row]))
     }
 
+    /// Where the `row` of the view starts in `text`. `None` for the footnotes.
+    pub fn row_start(&self, row: usize) -> Option<usize> {
+        self.blocks.get(row).copied()
+    }
+
     /// Where the text at `offset` of the source is in `text`. For what was rewritten, where that
     /// starts.
     pub fn from_source(&self, offset: usize) -> usize {

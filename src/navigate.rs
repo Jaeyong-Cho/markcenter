@@ -80,6 +80,11 @@ impl Navigation {
         self.going = Some(position);
     }
 
+    /// Where the open Document goes, once its text is there.
+    pub fn next_position(&self) -> Option<Position> {
+        self.going.clone()
+    }
+
     pub fn is_reading(&self) -> bool {
         self.reading
     }

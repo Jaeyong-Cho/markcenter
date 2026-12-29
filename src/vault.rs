@@ -1,10 +1,12 @@
 //! A Vault: a folder of Documents. Independent of GPUI.
 
-use std::fs::{self, File, OpenOptions};
+use std::collections::BTreeMap;
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use ignore::{DirEntry, WalkBuilder};
 
@@ -57,14 +59,36 @@ impl Vault {
     pub fn entries(&self) -> io::Result<Vec<Entry>> {
         // The walk reports a folder that it cannot read and goes on, also when that is the Vault.
         fs::read_dir(&self.folder)?;
-        let mut entries: Vec<Entry> = WalkBuilder::new(&self.folder)
-            // For other programs than git.
-            .ignore(false)
+        let mut entries: Vec<Entry> = self
+            .walk()
             .build()
             .filter_map(|found| self.entry(&found.ok()?))
             .collect();
         entries.sort_by_cached_key(Entry::place);
         Ok(entries)
+    }
+
+    /// The `entries`, and what tells whether a file changed, for every file that is neither hidden
+    /// nor ignored by git.
+    pub(crate) fn state(&self) -> io::Result<State> {
+        fs::read_dir(&self.folder)?;
+        let mut state = State::default();
+        for found in self.walk().build().flatten() {
+            state.entries.extend(self.entry(&found));
+            // Of what a symlink leads to. It may be gone by now.
+            if let Ok(file) = fs::metadata(found.path())
+                && file.is_file()
+                && let Some(path) = self.relative(found.path())
+            {
+                state.files.insert(path, Stamp::of(&file));
+            }
+        }
+        state.entries.sort_by_cached_key(Entry::place);
+        Ok(state)
+    }
+
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
     }
 
     /// The paths of the Documents among the `entries`.
@@ -117,6 +141,27 @@ impl Vault {
         saved
     }
 
+    /// Writes `text` as a Document that was deleted outside the app, with the folders it was in.
+    /// `Changed` when there is one again.
+    pub fn restore(&self, document: &str, text: &str) -> Result<(), SaveError> {
+        // Else it would create the folder of a Vault that is gone.
+        fs::read_dir(&self.folder)?;
+        let file = self.folder.join(document);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut new = File::create_new(&file).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => SaveError::Changed,
+            _ => SaveError::Failed(error),
+        })?;
+        let written = new.write_all(text.as_bytes()).and_then(|()| new.sync_all());
+        if written.is_err() {
+            // Else half of it would look like a change by another program.
+            let _ = fs::remove_file(&file);
+        }
+        Ok(written?)
+    }
+
     /// `None` for what a Vault does not show, the Vault's own folder included.
     fn entry(&self, found: &DirEntry) -> Option<Entry> {
         // That of a symlink itself, so that one to a folder is none.
@@ -125,15 +170,72 @@ impl Vault {
         if !folder && !(is_document(found) && found.is_file()) {
             return None;
         }
-        let parts: Option<Vec<&str>> = found
-            .strip_prefix(&self.folder)
-            .ok()?
-            .iter()
-            .map(|part| part.to_str())
-            .collect();
-        let path = parts?.join("/");
+        let path = self.relative(found)?;
         (!path.is_empty()).then_some(Entry { path, folder })
     }
+
+    /// The path of `found` as `Entry::path` is.
+    fn relative(&self, found: &Path) -> Option<String> {
+        let parts = found.strip_prefix(&self.folder).ok()?.iter();
+        let parts: Option<Vec<&str>> = parts.map(|part| part.to_str()).collect();
+        Some(parts?.join("/"))
+    }
+
+    fn walk(&self) -> WalkBuilder {
+        let mut walk = WalkBuilder::new(&self.folder);
+        // For other programs than git.
+        walk.ignore(false);
+        walk
+    }
+}
+
+/// A Vault at one moment.
+#[derive(Default)]
+pub(crate) struct State {
+    pub entries: Vec<Entry>,
+    /// By their paths, which are as `Entry::path` is.
+    pub files: BTreeMap<String, Stamp>,
+}
+
+/// Differs once a file was written or replaced.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Stamp {
+    length: u64,
+    modified: Option<SystemTime>,
+    /// That of the file itself, for one that is replaced by another as old and as long.
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl Stamp {
+    fn of(file: &Metadata) -> Self {
+        Self {
+            length: file.len(),
+            modified: file.modified().ok(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(file),
+        }
+    }
+}
+
+/// Adds those of the `documents` that are not among the `entries`, with the folders they are in.
+pub fn add_documents(entries: &mut Vec<Entry>, documents: Vec<String>) {
+    for path in documents {
+        let folders = path.match_indices('/').map(|(slash, _)| Entry {
+            path: path[..slash].into(),
+            folder: true,
+        });
+        let document = Entry {
+            path: path.clone(),
+            folder: false,
+        };
+        for entry in folders.chain([document]) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+    entries.sort_by_cached_key(Entry::place);
 }
 
 impl Entry {

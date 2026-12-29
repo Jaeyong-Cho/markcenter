@@ -41,6 +41,30 @@ impl Drafts {
         }
     }
 
+    /// The paths of the Documents in the `vault` that have one.
+    pub fn documents(&self, vault: &str) -> io::Result<Vec<String>> {
+        let files = match fs::read_dir(&self.folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            files => files?,
+        };
+        let mut documents = Vec::new();
+        for file in files {
+            let file = file?.path();
+            if file.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            // One may be saved and discarded at this moment.
+            let draft = fs::read(&file).ok();
+            let draft = draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok());
+            documents.extend(
+                draft
+                    .filter(|draft| draft.vault == vault)
+                    .map(|d| d.document),
+            );
+        }
+        Ok(documents)
+    }
+
     /// Keeps the `draft` in place of an earlier one of its Document.
     pub fn keep(&self, draft: &Draft) -> io::Result<()> {
         fs::create_dir_all(&self.folder)?;

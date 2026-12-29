@@ -7,6 +7,7 @@ mod finder;
 mod media;
 mod navigate;
 mod open;
+mod outside;
 mod panel;
 mod problem;
 mod sidebar;
@@ -37,6 +38,7 @@ use editor::{Mode, OpenDocument};
 use finder::FindBy;
 use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
+use outside::Outside;
 use panel::ResizeDrag;
 use update_button::Update;
 
@@ -62,8 +64,8 @@ struct Markcenter {
     /// To tell the user what happens in the background.
     window: AnyWindowHandle,
     navigation: Navigation,
-    /// Replacing one of these stops it.
-    walk: Task<()>,
+    outside: Outside,
+    /// Replacing it stops it.
     reading: Task<()>,
     update: Update,
     /// Replacing it checks at once.
@@ -99,6 +101,7 @@ impl Markcenter {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reload_vaults(cx);
+                this.outside.check();
                 this.update_check = update_button::check(cx);
             } else {
                 this.save(cx);
@@ -128,7 +131,7 @@ impl Markcenter {
             left: Vec::new(),
             window: window.window_handle(),
             navigation: Navigation::default(),
-            walk: Task::ready(()),
+            outside: Outside::default(),
             reading: Task::ready(()),
             update: Update::None,
             update_check: update_button::check(cx),
@@ -189,6 +192,9 @@ impl Markcenter {
                 "이 문서는 너무 길거나 UTF-8 텍스트가 아닙니다.",
             )
             .into(),
+            Content::Failed(error) if error.kind() == io::ErrorKind::NotFound => {
+                tr("This document was deleted.", "지워진 문서입니다.").into()
+            }
             Content::Failed(error) => tr(
                 format!("This document cannot be read: {error}"),
                 format!("이 문서를 읽을 수 없습니다: {error}"),
@@ -382,7 +388,11 @@ impl Render for Markcenter {
                     .child(toolbar)
                     .children(self.update_problem(cx))
                     .children(self.save_problem(cx))
-                    .child(source.unwrap_or_else(|| self.content(cx))),
+                    .child(
+                        self.compared(cx)
+                            .or(source)
+                            .unwrap_or_else(|| self.content(cx)),
+                    ),
             )
             .children(panel::right(self.layout.right, cx))
     }

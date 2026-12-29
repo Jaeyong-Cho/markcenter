@@ -1,5 +1,6 @@
 //! Opening Vaults and Documents.
 
+use std::collections::HashSet;
 use std::io;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
@@ -15,12 +16,12 @@ use gpui_kit::*;
 use markcenter::document::Document;
 use markcenter::language::tr;
 use markcenter::layout::Opened;
-use markcenter::link::Documents;
 use markcenter::vault::{Entry, Vault};
 use markcenter::view_text::ViewText;
 
 use crate::editor::OpenDocument;
 use crate::navigate::{Navigation, Position};
+use crate::outside::Outside;
 use crate::{Markcenter, drafts, media};
 
 /// How far the tree of the open Vault is.
@@ -82,7 +83,7 @@ impl Markcenter {
         self.navigation = Navigation::default();
         self.reading = Task::ready(());
         self.listing = Listing::Loading;
-        self.walk = Task::ready(());
+        self.outside = Outside::default();
         self.tree.update(cx, |tree, cx| tree.set_items([], cx));
         cx.notify();
     }
@@ -102,37 +103,27 @@ impl Markcenter {
         if let Some(document) = document {
             self.open_document(document, cx);
         }
-        let entries = cx.background_spawn(async move {
-            let entries = Vault::local(folder).entries()?;
-            let documents = entries.iter().filter(|entry| !entry.folder);
-            let documents = Documents::new(documents.map(|entry| entry.path.clone()).collect());
-            Ok((entries, documents))
-        });
-        self.walk = cx.spawn(async move |this, cx| {
-            let entries = entries.await;
-            // Fails only once the window is gone.
-            let _ = this.update(cx, |this, cx| {
-                this.listing = match entries {
-                    Ok((entries, documents)) => {
-                        this.fill_tree(entries, cx);
-                        this.navigation.set_documents(documents);
-                        Listing::Listed
-                    }
-                    Err(error) => Listing::Failed(error),
-                };
-                this.settle(cx);
-                cx.notify();
-            });
-        });
+        self.watch_vault(Vault::local(folder), cx);
     }
 
-    /// Shows the `entries` with the open Document selected.
-    fn fill_tree(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+    /// Shows the `entries`. The first time selects the open Document, and from then on keeps what is
+    /// selected and which folders are open.
+    pub fn fill_tree(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        let first = matches!(self.listing, Listing::Loading);
         let open = self.opened_document().map(SharedString::new);
         self.tree.update(cx, |tree, cx| {
-            tree.set_items(tree_items(&mut entries.into_iter().peekable(), ""), cx);
-            if let Some(open) = open {
+            let selected = tree.selected_item().map(|item| item.id.clone());
+            let roots = (0..).map_while(|ix| tree.entry(ix));
+            let mut expanded = HashSet::new();
+            for root in roots.filter(|entry| entry.is_root()) {
+                add_expanded(root.item(), &mut expanded);
+            }
+            let mut entries = entries.into_iter().peekable();
+            tree.set_items(tree_items(&mut entries, "", &expanded), cx);
+            if first && let Some(open) = open {
                 select(tree, &open, cx);
+            } else if let Some(selected) = selected {
+                tree.set_selected_index(tree.index_of(&selected), cx);
             }
         });
     }
@@ -225,6 +216,7 @@ impl Markcenter {
                 }
                 this.place_caret(cx);
                 this.settle(cx);
+                this.catch_up(cx);
             });
         });
         cx.notify();
@@ -298,20 +290,36 @@ pub fn notify(title: &'static str, error: impl ToString, window: &mut Window, cx
     window.push_notification(Notification::error(error.to_string()).title(title), cx);
 }
 
+/// Adds the folders that are open in the tree, also within those that are not.
+fn add_expanded(item: &TreeItem, expanded: &mut HashSet<SharedString>) {
+    if item.is_expanded() {
+        expanded.insert(item.id.clone());
+    }
+    for child in &item.children {
+        add_expanded(child, expanded);
+    }
+}
+
 /// The items of the folder at `parent`, which ends in `/` unless it is the Vault itself. `entries`
 /// lists each folder right before what it holds.
-fn tree_items(entries: &mut Peekable<impl Iterator<Item = Entry>>, parent: &str) -> Vec<TreeItem> {
+fn tree_items(
+    entries: &mut Peekable<impl Iterator<Item = Entry>>,
+    parent: &str,
+    expanded: &HashSet<SharedString>,
+) -> Vec<TreeItem> {
     let mut items = Vec::new();
     while let Some(entry) = entries.next_if(|entry| entry.path.starts_with(parent)) {
         let name = entry.path[parent.len()..].to_owned();
         let children = if entry.folder {
-            tree_items(entries, &format!("{}/", entry.path))
+            tree_items(entries, &format!("{}/", entry.path), expanded)
         } else {
             Vec::new()
         };
+        let path = SharedString::from(entry.path);
         items.push(
-            TreeItem::new(entry.path, name)
+            TreeItem::new(path.clone(), name)
                 .folder(entry.folder)
+                .expanded(expanded.contains(&path))
                 .children(children),
         );
     }

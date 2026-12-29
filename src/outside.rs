@@ -1,0 +1,500 @@
+//! Following what other programs change in the open Vault, and the choices in a Conflict.
+
+use std::collections::HashSet;
+use std::io;
+use std::sync::Arc;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    diff::{Diff, DiffFile, DiffMode, DiffState},
+    h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use markcenter::compare::{Edits, patch};
+use markcenter::document::{Document, Theirs, Unsaved, Why};
+use markcenter::language::tr;
+use markcenter::link::Documents;
+use markcenter::vault::{Entry, Vault, add_documents, is_document};
+use markcenter::view_text::ViewText;
+use markcenter::watch::{Changes, Watch, watch};
+
+use crate::editor::OpenDocument;
+use crate::navigate::Position;
+use crate::open::{Content, Listing, notify};
+use crate::problem::problem;
+use crate::{Markcenter, drafts, media};
+
+/// What the app knows of the open Vault from its reports.
+#[derive(Default)]
+pub struct Outside {
+    watch: Option<Watch>,
+    entries: Vec<Entry>,
+    /// Whether the open Document changed while it was read.
+    missed: bool,
+    comparison: Option<Comparison>,
+    /// Replacing one of these stops it.
+    _reports: Option<Task<()>>,
+    listing: Option<Task<()>>,
+    reading: Option<Task<()>>,
+}
+
+/// The two sides of a Conflict.
+struct Comparison {
+    document: EntityId,
+    theirs: String,
+    /// `None` until they are compared.
+    result: Option<Compared>,
+    _work: Task<()>,
+}
+
+enum Compared {
+    Differ(Entity<DiffState>),
+    /// They differ in line breaks at most.
+    Same,
+}
+
+/// A Document as its file has it now.
+struct Newer {
+    document: Arc<Document>,
+    view: ViewText,
+    /// What changed in its text, and in the source that the editor shows.
+    edits: Edits,
+    source_edits: Edits,
+}
+
+impl Newer {
+    /// `None` when the app cannot show it.
+    fn than(old: &Document) -> io::Result<Option<Self>> {
+        Ok(old.read_again()?.map(|new| Self {
+            view: ViewText::of(&new.text()),
+            edits: Edits::between(&old.text(), &new.text()),
+            source_edits: Edits::between(&old.source(), &new.source()),
+            document: Arc::new(new),
+        }))
+    }
+}
+
+impl Outside {
+    /// Looks for changes that the system did not tell of.
+    pub fn check(&self) {
+        if let Some(watch) = &self.watch {
+            watch.check();
+        }
+    }
+}
+
+impl Markcenter {
+    /// Lists the `vault`, and follows it from then on.
+    pub fn watch_vault(&mut self, vault: Vault, cx: &mut Context<Self>) {
+        let (send, reports) = smol::channel::unbounded();
+        let watch = watch(vault, move |report| {
+            let report = report.map(|changes| {
+                let entries = changes.entries.iter().flatten();
+                let documents = entries.filter(|entry| !entry.folder);
+                let documents = documents.map(|entry| entry.path.clone()).collect();
+                (changes, Documents::new(documents))
+            });
+            // Fails only once the Vault is closed.
+            let _ = send.try_send(report);
+        });
+        let reports = cx.spawn(async move |this, cx| {
+            while let Ok(report) = reports.recv().await {
+                // Fails only once the window is gone.
+                let _ = this.update(cx, |this, cx| this.vault_changed(report, cx));
+            }
+        });
+        self.outside = Outside {
+            watch: Some(watch),
+            _reports: Some(reports),
+            ..Outside::default()
+        };
+    }
+
+    /// Everything that follows the files of the Vault starts here.
+    fn vault_changed(&mut self, report: io::Result<(Changes, Documents)>, cx: &mut Context<Self>) {
+        cx.notify();
+        let (changes, documents) = match report {
+            Ok(report) => report,
+            Err(error) => {
+                self.outside.listing = None;
+                self.listing = Listing::Failed(error);
+                return;
+            }
+        };
+        if let Some(entries) = changes.entries {
+            self.outside.entries = entries;
+            self.navigation.set_documents(documents);
+            self.list_documents(cx);
+        }
+        let Some(vault) = self.opened_vault() else {
+            return;
+        };
+        let others = changes.files.iter().map(|file| vault.join(file));
+        let others: HashSet<_> = others.filter(|file| !is_document(file)).collect();
+        media::refresh_files(&others, cx);
+        let Some(path) = self.opened_document().map(str::to_owned) else {
+            return;
+        };
+        if !changes.files.contains(&path) {
+            return;
+        }
+        if self.navigation.is_reading() {
+            self.outside.missed = true;
+        } else if let Some(open) = self.open_editor().cloned() {
+            open.update(cx, |open, cx| open.file_changed(cx));
+        } else {
+            // It could not be shown before.
+            self.navigation.go_next(Position::Top);
+            self.read_document(path, cx);
+        }
+    }
+
+    /// Fills the tree, also with the Documents that are gone but have a Draft.
+    fn list_documents(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.opened_vault().map(Vault::local) else {
+            return;
+        };
+        let mut entries = self.outside.entries.clone();
+        let entries = cx.background_spawn(async move {
+            match drafts().documents(&vault.id()) {
+                Ok(documents) => add_documents(&mut entries, documents),
+                Err(error) => eprintln!("The drafts cannot be listed: {error}"),
+            }
+            entries
+        });
+        self.outside.listing = Some(cx.spawn(async move |this, cx| {
+            let entries = entries.await;
+            // Fails only once the window is gone.
+            let _ = this.update(cx, |this, cx| {
+                this.fill_tree(entries, cx);
+                this.listing = Listing::Listed;
+                this.settle(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The open Document is read. It may have changed meanwhile.
+    pub fn catch_up(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.outside.missed)
+            && let Some(open) = self.open_editor().cloned()
+        {
+            open.update(cx, |open, cx| open.file_changed(cx));
+        }
+    }
+
+    /// Something about the `document`, open or left, is new.
+    pub fn follow_file(&mut self, document: &Entity<OpenDocument>, cx: &mut Context<Self>) {
+        if document.update(cx, |document, _| document.is_deletion_new()) {
+            self.list_documents(cx);
+        }
+        if self.open_editor() != Some(document) {
+            return;
+        }
+        let compared = |comparison: &Comparison| comparison.document == document.entity_id();
+        if let Some(comparison) = self.outside.comparison.take_if(|it| compared(it)) {
+            match document.read(cx).conflict() {
+                Some(Theirs::Text(theirs)) if *theirs == comparison.theirs => {
+                    self.outside.comparison = Some(comparison);
+                }
+                Some(Theirs::Text(_)) => self.compare(cx),
+                _ => {}
+            }
+        }
+        if document.update(cx, |document, _| document.is_file_new()) {
+            self.read_theirs(false, cx);
+        }
+    }
+
+    /// Shows the open Document as its file has it now, at the same place. When it has a Draft, the
+    /// user has to have chosen to `discard` it.
+    fn read_theirs(&mut self, discard: bool, cx: &mut Context<Self>) {
+        let Some(open) = self.open_editor().cloned() else {
+            return;
+        };
+        let state = open.read(cx);
+        state.take_source(cx);
+        let (document, changes) = (state.document.clone(), state.changes);
+        let newer = cx.background_spawn(async move {
+            match Newer::than(&document) {
+                // As after a save by the app.
+                Ok(Some(newer)) if !discard && newer.document.text() == document.text() => None,
+                newer => Some(newer),
+            }
+        });
+        let window = self.window;
+        self.outside.reading = Some(cx.spawn(async move |this, cx| {
+            let Some(newer) = newer.await else {
+                return;
+            };
+            // Both fail only once the window is gone.
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.open_editor() != Some(&open) || this.navigation.is_reading() {
+                        return;
+                    }
+                    let state = open.read(cx);
+                    // What the user types in the meantime is a Draft, which its save looks after.
+                    if state.changes != changes
+                        || !(discard || state.is_saved())
+                        || state.is_composing(cx)
+                    {
+                        open.update(cx, |open, _| open.look_later());
+                        return;
+                    }
+                    this.show_theirs(&open, newer, discard, window, cx);
+                });
+            });
+        }));
+    }
+
+    fn show_theirs(
+        &mut self,
+        open: &Entity<OpenDocument>,
+        newer: io::Result<Option<Newer>>,
+        discard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if discard {
+            let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+            let discarded = match &newer {
+                // The Draft may be all there is.
+                Err(error) if !gone(error) => Err(io::Error::other(error.to_string())),
+                _ => open.read(cx).document.discard_draft(),
+            };
+            if let Err(error) = discarded {
+                let title = tr(
+                    "Your changes were not discarded.",
+                    "내 변경을 버리지 못했습니다.",
+                );
+                notify(title, error, window, cx);
+                return;
+            }
+        }
+        self.outside.comparison = None;
+        let newer = match newer {
+            Ok(Some(newer)) => newer,
+            other => {
+                open.update(cx, |open, _| open.forget());
+                self.set_content(other.map_or_else(Content::Failed, |_| Content::NoText), cx);
+                self.list_documents(cx);
+                return;
+            }
+        };
+        let place = self.same_place(&newer, cx);
+        self.navigation.go_next(place);
+        open.update(cx, |open, cx| {
+            open.replace(newer.document, &newer.source_edits, window, cx);
+        });
+        self.navigation.end_reading(&newer.view.text, cx);
+        if let Content::Document { view, .. } = &mut self.content {
+            **view = newer.view;
+        }
+        self.settle(cx);
+        cx.notify();
+    }
+
+    /// Where what is at the top of the rendered text is in the `newer` one.
+    fn same_place(&self, newer: &Newer, cx: &App) -> Position {
+        if let Some(position) = self.navigation.next_position() {
+            return position;
+        }
+        let Content::Document { text, view, .. } = &self.content else {
+            return Position::Top;
+        };
+        let mut top = text.read(cx).list_state().logical_scroll_top();
+        if let Some(start) = view.row_start(top.item_ix) {
+            let start = newer.edits.moved(view.to_source(start));
+            if let Some((row, _)) = newer.view.row_at(newer.view.from_source(start)) {
+                top.item_ix = row;
+            }
+        }
+        Position::Left(top)
+    }
+
+    /// Shows both sides of the Conflict of the open Document.
+    fn compare(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.open_editor() else {
+            return;
+        };
+        let state = open.read(cx);
+        let Some(Theirs::Text(theirs)) = state.conflict().cloned() else {
+            return;
+        };
+        state.take_source(cx);
+        let document = open.entity_id();
+        let patch = cx.background_spawn({
+            let (theirs, mine) = (theirs.clone(), state.document.text());
+            async move { patch(&theirs, &mine).map(|patch| DiffFile::parse(&patch)) }
+        });
+        let work = cx.spawn(async move |this, cx| {
+            let patch = patch.await;
+            // Fails only once the window is gone.
+            let _ = this.update(cx, |this, cx| {
+                let result = match patch {
+                    None => Compared::Same,
+                    // The app wrote the patch itself, so it can be read.
+                    Some(files) => Compared::Differ(cx.new(|cx| {
+                        let files = files.unwrap_or_default().into_iter();
+                        let files = files.map(|file| file.with_language("markdown"));
+                        DiffState::new(files, cx).with_mode(DiffMode::Split)
+                    })),
+                };
+                if let Some(comparison) = &mut this.outside.comparison {
+                    comparison.result = Some(result);
+                }
+                cx.notify();
+            });
+        });
+        self.outside.comparison = Some(Comparison {
+            document,
+            theirs,
+            result: None,
+            _work: work,
+        });
+        cx.notify();
+    }
+
+    fn comparison(&self) -> Option<&Comparison> {
+        let open = self.open_editor()?.entity_id();
+        let comparison = self.outside.comparison.as_ref();
+        comparison.filter(|comparison| comparison.document == open)
+    }
+
+    /// Both sides of the Conflict, when that is what to show.
+    pub fn compared(&self, cx: &App) -> Option<Div> {
+        let theme = cx.theme();
+        let side = |name: &'static str| div().flex_1().px_3().child(name);
+        let result = match &self.comparison()?.result {
+            None => div().into_any_element(),
+            Some(Compared::Same) => div()
+                .p_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(tr(
+                    "Only the line breaks differ.",
+                    "줄바꿈 형식만 다릅니다.",
+                ))
+                .into_any_element(),
+            Some(Compared::Differ(diff)) => Diff::new(diff)
+                .header_visible(false)
+                .soft_wrap(true)
+                .size_full()
+                .into_any_element(),
+        };
+        Some(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    h_flex()
+                        .py_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(side(tr("On disk", "디스크 것")))
+                        .child(side(tr("Mine", "내 것"))),
+                )
+                .child(div().flex_1().min_h_0().child(result)),
+        )
+    }
+
+    /// Says that the open Document is in a Conflict, and lets the user settle it.
+    pub fn conflict_problem(&self, unsaved: &Unsaved, cx: &Context<Self>) -> Option<Div> {
+        let Why::Conflict(theirs) = &unsaved.why else {
+            return None;
+        };
+        let deleted = *theirs == Theirs::Deleted;
+        let what = if deleted {
+            tr(
+                "This document has changes of yours, and was deleted outside the app.",
+                "내 변경이 있는 문서가 앱 밖에서 지워졌습니다.",
+            )
+        } else {
+            tr(
+                "This document has changes of yours, and was also changed outside the app.",
+                "내 변경이 있는 문서가 앱 밖에서도 바뀌었습니다.",
+            )
+        };
+        let now = if *theirs == Theirs::NoText {
+            tr(
+                "The file is now too long or no UTF-8 text, so the app cannot replace it. To keep \
+                 your changes, move the file away first. Nothing is saved until then.",
+                "파일이 이제 너무 길거나 UTF-8 텍스트가 아니어서 앱이 바꿀 수 없습니다. 내 변경을 \
+                 유지하려면 먼저 그 파일을 옮기세요. 그때까지 저장하지 않습니다.",
+            )
+        } else {
+            tr(
+                "Nothing is saved to the file until you choose.",
+                "고를 때까지 파일에 저장하지 않습니다.",
+            )
+        };
+        let kept = match &unsaved.not_kept {
+            None => tr(
+                "Your changes are kept on this computer, also after a restart.",
+                "내 변경은 이 컴퓨터에 보관되어 앱을 다시 켜도 남아 있습니다.",
+            )
+            .to_owned(),
+            Some(error) => tr(
+                format!(
+                    "Your changes could not be kept on this computer. Leave the app open. {error}"
+                ),
+                format!("내 변경을 이 컴퓨터에 보관하지 못했습니다. 앱을 끄지 마세요. {error}"),
+            ),
+        };
+        let comparing = self.comparison().is_some();
+        let buttons =
+            h_flex()
+                .gap_2()
+                .when(*theirs != Theirs::NoText, |buttons| {
+                    let label = if deleted {
+                        tr("Keep mine and restore the file", "내 것으로 파일 되살리기")
+                    } else {
+                        tr("Keep mine", "내 것 유지")
+                    };
+                    buttons.child(Button::new("keep-mine").small().label(label).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(open) = this.open_editor().cloned() {
+                                open.update(cx, |open, cx| open.keep_mine(cx));
+                            }
+                        }),
+                    ))
+                })
+                .child(
+                    Button::new("read-theirs")
+                        .small()
+                        .label(if deleted {
+                            tr("Discard mine", "내 것 버리기")
+                        } else {
+                            tr("Read the one on disk", "디스크 것 읽기")
+                        })
+                        .tooltip(tr("Discards your changes", "내 변경을 버립니다"))
+                        .on_click(cx.listener(|this, _, _, cx| this.read_theirs(true, cx))),
+                )
+                .when(matches!(theirs, Theirs::Text(_)), |buttons| {
+                    buttons.child(
+                        Button::new("compare")
+                            .small()
+                            .ghost()
+                            .label(if comparing {
+                                tr("Close the comparison", "비교 닫기")
+                            } else {
+                                tr("Compare", "비교")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if comparing {
+                                    this.outside.comparison = None;
+                                    cx.notify();
+                                } else {
+                                    this.compare(cx);
+                                }
+                            })),
+                    )
+                });
+        Some(problem(what, now.into(), kept, cx).child(buttons))
+    }
+}

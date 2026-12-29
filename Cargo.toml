@@ -18,8 +18,11 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 ignore = "0.4"
 # The parser of gpui-kit, so that both read a Document the same way.
 markdown = "1"
+notify = "9"
 # Of the paths in links.
 percent-encoding = "2"
+# As in gpui-kit, which shows what this compares.
+similar = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Runs curl without holding up a thread.

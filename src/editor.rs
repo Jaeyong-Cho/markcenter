@@ -1,5 +1,6 @@
 //! Editing the source of a Document, and the moments at which it is saved.
 
+use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,14 +12,14 @@ use gpui_kit::component::{
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{
         Editor, EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputEvent,
-        InputHighlighter, Rope,
+        InputHighlighter, Rope, RopeExt as _,
     },
 };
 use gpui_kit::*;
-use markcenter::document::{Document, Unsaved};
+use markcenter::compare::Edits;
+use markcenter::document::{Document, Theirs, Unsaved, Why};
 use markcenter::highlight;
 use markcenter::language::tr;
-use markcenter::vault::SaveError;
 use markcenter::view_text::ViewText;
 
 use crate::Markcenter;
@@ -48,6 +49,12 @@ pub struct OpenDocument {
     progress: Progress,
     /// Why the last save failed. It stays until one succeeds.
     problem: Option<Unsaved>,
+    /// Whether the file may hold something new.
+    file_new: bool,
+    /// Whether the tree lists it as deleted.
+    known_deleted: bool,
+    /// Whether the app itself changes the text of the editor.
+    replacing: bool,
     /// Saves after a pause. Replacing it starts the pause anew.
     pause: Task<()>,
     /// Replacing it only drops the result: a save that began ends, and the next one waits for it.
@@ -76,6 +83,9 @@ impl OpenDocument {
                 Progress::Rest
             },
             problem: None,
+            file_new: false,
+            known_deleted: false,
+            replacing: false,
             pause: Task::ready(()),
             saving: Task::ready(()),
         }
@@ -127,7 +137,7 @@ impl OpenDocument {
         // Nothing here may change the text or the caret: the Korean input method of macOS replaces
         // the last letter over and over, and loses track.
         cx.subscribe(&editor, |this, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
+            if matches!(event, InputEvent::Change) && !this.replacing {
                 this.changes += 1;
                 this.progress = Progress::Changed;
                 this.pause = cx.spawn(async move |this, cx| {
@@ -150,21 +160,143 @@ impl OpenDocument {
         }
     }
 
+    /// Whether all changes are in the file.
+    pub fn is_saved(&self) -> bool {
+        self.progress == Progress::Rest && self.problem.is_none()
+    }
+
+    /// Whether the input method is in the middle of a letter. Never on macOS, where every step of it
+    /// is a change.
+    pub fn is_composing(&self, cx: &App) -> bool {
+        let editor = self.editor.as_ref();
+        editor.is_some_and(|editor| editor.read(cx).is_composing())
+    }
+
+    /// What the file holds, in a Conflict.
+    pub fn conflict(&self) -> Option<&Theirs> {
+        match &self.problem.as_ref()?.why {
+            Why::Conflict(theirs) => Some(theirs),
+            Why::Failed(_) => None,
+        }
+    }
+
+    /// Something happened to the file.
+    pub fn file_changed(&mut self, cx: &mut Context<Self>) {
+        self.file_new = true;
+        if self.progress == Progress::Changed || self.problem.is_some() {
+            // Finds a Conflict, and also when there is none any more.
+            self.save(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Whether to look at the file now. Asked once for each change.
+    pub fn is_file_new(&mut self) -> bool {
+        self.is_saved() && mem::take(&mut self.file_new)
+    }
+
+    /// Leaves the file for after the next save.
+    pub fn look_later(&mut self) {
+        self.file_new = true;
+    }
+
+    /// Whether the Document was deleted, or came back, since this was last asked.
+    pub fn is_deletion_new(&mut self) -> bool {
+        let deleted = self.conflict() == Some(&Theirs::Deleted);
+        mem::replace(&mut self.known_deleted, deleted) != deleted
+    }
+
+    /// Goes on with the `document`, which `edits` lead to from the source in the editor. The caret,
+    /// the scroll position and the steps to undo stay.
+    pub fn replace(
+        &mut self,
+        document: Arc<Document>,
+        edits: &Edits,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.document = document;
+        self.settle_as_saved();
+        self.caret = edits.moved(self.caret);
+        let (Some(editor), Some((before, after))) = (&self.editor, edits.span()) else {
+            return;
+        };
+        let with = self.document.source()[after].to_owned();
+        self.replacing = true;
+        editor.update(cx, |editor, cx| {
+            let selected = editor.selected_range();
+            let selected = edits.moved(selected.start)..edits.moved(selected.end);
+            let scroll = editor.scroll_offset();
+            // What is at the top of the view, and in which of the lines on the screen it is.
+            let height = editor.line_height().unwrap_or(px(1.));
+            let top = ((-scroll.y / height) as usize)
+                .min(editor.display_map().display_row_count().saturating_sub(1));
+            let line = editor.display_map().display_row_to_buffer_line(top);
+            let row = editor.display_map().buffer_line_to_display_row(line);
+            let start = edits.moved(editor.text().line_start_offset(line));
+            editor.begin_undo_group();
+            editor.set_selected_range(before, cx);
+            editor.replace(with, window, cx);
+            editor.end_undo_group();
+            editor.set_selected_range(selected, cx);
+            let line = editor.text().offset_to_point(start).row;
+            let moved = editor.display_map().buffer_line_to_display_row(line);
+            let y = scroll.y + height * (row as f32 - moved as f32);
+            editor.set_scroll_offset(point(scroll.x, y.min(px(0.))), cx);
+        });
+        // Once the editor has told of the change.
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            // Fails only once the Document is closed.
+            let _ = this.update(cx, |this, _| this.replacing = false);
+        });
+    }
+
+    /// Lets go of the Draft.
+    pub fn forget(&mut self) {
+        self.editor = None;
+        self.settle_as_saved();
+    }
+
+    fn settle_as_saved(&mut self) {
+        self.progress = Progress::Rest;
+        self.problem = None;
+        self.pause = Task::ready(());
+        self.saving = Task::ready(());
+    }
+
+    /// Settles a Conflict with what is in the editor.
+    pub fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        if let Some(theirs) = self.conflict().cloned() {
+            self.save_by(move |document| document.keep_mine(&theirs), cx);
+        }
+    }
+
     /// Saves in the background.
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        if self.untouched() {
-            return;
+        if !self.untouched() {
+            self.save_by(Document::save, cx);
         }
+    }
+
+    fn save_by(
+        &mut self,
+        save: impl FnOnce(&Document) -> Result<(), Unsaved> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.take_source(cx);
         self.pause = Task::ready(());
         self.progress = Progress::Saving;
         let document = self.document.clone();
-        let saved = cx.background_spawn(async move { document.save() });
+        let saved = cx.background_spawn(async move { save(&document) });
         self.saving = cx.spawn(async move |this, cx| {
             let saved = saved.await;
             // Fails only once the Document is closed.
             let _ = this.update(cx, |this, cx| {
                 this.problem = saved.err();
+                // Undoing the changes ends a Conflict too, and the file is still another.
+                this.file_new |= this.conflict().is_some();
                 // Unless it was changed meanwhile.
                 if this.progress == Progress::Saving {
                     this.progress = Progress::Rest;
@@ -214,6 +346,7 @@ impl Markcenter {
     /// was not saved.
     pub fn document_changed(&mut self, document: &Entity<OpenDocument>, cx: &mut Context<Self>) {
         cx.notify();
+        self.follow_file(document, cx);
         let state = document.read(cx);
         if !self.left.contains(document) || state.progress != Progress::Rest {
             return;
@@ -393,6 +526,9 @@ impl Markcenter {
         }
         let muted = cx.theme().muted_foreground;
         let (text, color) = match (&document.problem, document.progress) {
+            (Some(_), _) if document.conflict().is_some() => {
+                (tr("Conflict", "충돌"), cx.theme().danger)
+            }
             (Some(_), _) => (tr("Not saved", "저장 안 됨"), cx.theme().danger),
             (None, Progress::Rest) => (tr("Saved", "저장됨"), muted),
             (None, Progress::Changed) => (tr("Edited", "수정됨"), muted),
@@ -404,6 +540,9 @@ impl Markcenter {
     /// Why the open Document is not saved.
     pub fn save_problem(&self, cx: &Context<Self>) -> Option<Div> {
         let unsaved = self.open_editor()?.read(cx).problem.as_ref()?;
+        if let Some(conflict) = self.conflict_problem(unsaved, cx) {
+            return Some(conflict);
+        }
         let key = if cfg!(target_os = "macos") {
             "⌘S"
         } else {
@@ -442,12 +581,12 @@ fn not_saved() -> &'static str {
 
 fn cause(unsaved: &Unsaved) -> String {
     let why = match &unsaved.why {
-        SaveError::Changed => tr(
+        Why::Conflict(_) => tr(
             "The file was changed or deleted outside the app, so it was left as it is.",
             "파일이 앱 밖에서 바뀌거나 지워져 그대로 두었습니다.",
         )
         .to_owned(),
-        SaveError::Failed(error) => error.to_string(),
+        Why::Failed(error) => error.to_string(),
     };
     match &unsaved.not_kept {
         Some(error) => format!("{why} / {error}"),
