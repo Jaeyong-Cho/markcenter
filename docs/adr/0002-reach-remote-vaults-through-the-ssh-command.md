@@ -13,3 +13,5 @@ The app reads and writes a vault on another machine by running shell commands th
 - The other machine must have a POSIX shell, so a Windows machine cannot hold a remote vault.
 - There are no change notifications, so the app polls.
 - A save has to check for outside changes and replace the file by commands of our own.
+- One connection stays open for each open vault, so that a poll costs one request and no login. Windows has no connection sharing in `ssh`, so the app keeps the shell itself.
+- The app applies the ignore rules of git itself, so the other machine needs no git.

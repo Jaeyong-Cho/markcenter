@@ -1,4 +1,7 @@
-//! What a Vault shows of a real folder.
+//! What a Vault shows of a real folder, on this computer and on another one.
+
+#[cfg(unix)]
+mod ssh;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -7,6 +10,34 @@ use std::process::Command;
 
 use markcenter::vault::{SaveError, Vault, add_documents};
 use tempfile::TempDir;
+
+/// Opens the Vault in a folder.
+type Open = fn(&Path) -> Vault;
+
+/// Runs each test on this computer, and on another Machine.
+macro_rules! on_each_machine {
+    ($($(#[$meta:meta])* $name:ident,)*) => {
+        mod local {
+            $($(#[$meta])* #[test] fn $name() { super::$name(super::open); })*
+        }
+        #[cfg(unix)]
+        mod remote {
+            $($(#[$meta])* #[test] fn $name() { super::$name(super::ssh::open); })*
+        }
+    };
+}
+
+on_each_machine! {
+    a_vault_lists_folders_first_then_documents_by_name,
+    hidden_items_and_those_git_ignores_are_left_out,
+    /// Creating a symlink takes a privilege on Windows.
+    #[cfg(unix)]
+    folders_behind_a_symlink_are_left_out_but_not_documents,
+    a_document_reads_as_it_is_written,
+    a_document_that_is_no_utf_8_or_exceeds_1_mib_has_no_text,
+    a_vault_or_document_that_is_gone_is_an_error,
+    documents_that_are_gone_can_be_added_in_their_places,
+}
 
 /// The Vault in `folder`.
 fn open(folder: &Path) -> Vault {
@@ -44,8 +75,7 @@ fn listed(vault: &Vault) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn a_vault_lists_folders_first_then_documents_by_name() {
+fn a_vault_lists_folders_first_then_documents_by_name(open: Open) {
     let dir = folder_with(&[
         "readme.md",
         "Zebra.MARKDOWN",
@@ -77,8 +107,7 @@ fn a_vault_lists_folders_first_then_documents_by_name() {
     );
 }
 
-#[test]
-fn hidden_items_and_those_git_ignores_are_left_out() {
+fn hidden_items_and_those_git_ignores_are_left_out(open: Open) {
     let dir = folder_with(&[
         ".hidden.md",
         ".obsidian/notes.md",
@@ -108,10 +137,8 @@ fn hidden_items_and_those_git_ignores_are_left_out() {
     assert_eq!(listed(&open(&dir.path().join("docs"))), ["kept.md"]);
 }
 
-/// Creating a symlink takes a privilege on Windows.
 #[cfg(unix)]
-#[test]
-fn folders_behind_a_symlink_are_left_out_but_not_documents() {
+fn folders_behind_a_symlink_are_left_out_but_not_documents(open: Open) {
     use std::os::unix::fs::symlink;
 
     let elsewhere = folder_with(&["inside.md"]);
@@ -134,8 +161,7 @@ fn folders_behind_a_symlink_are_left_out_but_not_documents() {
     assert_eq!(listed(&open(&dir.path().join("linked"))), ["inside.md"]);
 }
 
-#[test]
-fn a_document_reads_as_it_is_written() {
+fn a_document_reads_as_it_is_written(open: Open) {
     let dir = folder_with(&[]);
     let text = "# 제목\r\n\r\nText\n";
     write(dir.path(), "문서/첫 글.md", text);
@@ -145,8 +171,7 @@ fn a_document_reads_as_it_is_written() {
     assert_eq!(read.as_deref(), Some(text));
 }
 
-#[test]
-fn a_document_that_is_no_utf_8_or_exceeds_1_mib_has_no_text() {
+fn a_document_that_is_no_utf_8_or_exceeds_1_mib_has_no_text(open: Open) {
     let dir = folder_with(&[]);
     write(dir.path(), "latin.md", b"caf\xe9");
     write(dir.path(), "limit.md", "a".repeat(1024 * 1024));
@@ -158,8 +183,7 @@ fn a_document_that_is_no_utf_8_or_exceeds_1_mib_has_no_text() {
     assert_eq!(vault.read("long.md").unwrap(), None);
 }
 
-#[test]
-fn a_vault_or_document_that_is_gone_is_an_error() {
+fn a_vault_or_document_that_is_gone_is_an_error(open: Open) {
     let dir = folder_with(&[]);
 
     let gone = open(&dir.path().join("gone")).entries();
@@ -262,8 +286,7 @@ fn a_document_in_a_read_only_folder_is_not_saved() {
     assert_eq!(fs::read_to_string(dir.path().join("a.md")).unwrap(), "a.md");
 }
 
-#[test]
-fn documents_that_are_gone_can_be_added_in_their_places() {
+fn documents_that_are_gone_can_be_added_in_their_places(open: Open) {
     let dir = folder_with(&["b/x.md", "c.md"]);
     let vault = open(dir.path());
     let mut entries = vault.entries().unwrap();

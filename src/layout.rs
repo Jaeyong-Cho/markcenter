@@ -55,6 +55,8 @@ pub enum Mode {
 /// What the user has open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Opened {
+    /// The Machine that the Vault is on. `None` for this computer.
+    pub host: Option<String>,
     /// The folder of the Vault.
     pub vault: PathBuf,
     /// The path of the Document within the Vault.

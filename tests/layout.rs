@@ -33,6 +33,7 @@ fn a_saved_layout_loads_again_from_a_directory_that_was_not_there() {
             window,
             mode,
             opened: Some(Opened {
+                host: Some("server".into()),
                 vault: "/home/me/notes".into(),
                 document: Some("문서/첫 글.md".into()),
             }),

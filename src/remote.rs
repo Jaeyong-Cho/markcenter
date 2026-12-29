@@ -1,0 +1,1248 @@
+//! A Vault on another Machine, reached through the `ssh` of the system (ADR 0002), and the copies of
+//! its files on this computer. Independent of GPUI.
+//!
+//! One connection stays open and runs a shell, which gets each request on its input. The other
+//! Machine needs only that shell, `find`, `cat` and `ls` or `stat`.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::fs;
+use std::hash::{BuildHasher as _, Hasher as _};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
+
+use crate::draft::hash;
+use crate::language::tr;
+use crate::vault::{
+    Entry, MAX_BYTES, Stamp, State, check_name, is_document, temporary_beside, write_through,
+};
+
+/// Defines what the requests use, and prints the path of the user's own ignore rules.
+const SETUP: &str = include_str!("remote.sh");
+
+/// What the functions in `remote.sh` return.
+const MISSING: u8 = 44;
+const NOT_A_FILE: u8 = 45;
+const DENIED: u8 = 46;
+const CANNOT_LIST: u8 = 47;
+
+/// How to reach a folder on another Machine, and where its copies go.
+#[derive(Clone, Debug)]
+pub struct Place {
+    /// As the user's SSH configuration names it.
+    pub host: String,
+    /// Absolute, or below `~/`.
+    pub path: String,
+    /// The `ssh` program.
+    pub ssh: PathBuf,
+    /// How long the other Machine may stay silent.
+    pub timeout: Duration,
+    /// The folder with the copies of all Vaults.
+    pub copies: PathBuf,
+}
+
+pub(crate) struct Remote {
+    place: Place,
+    /// Locked throughout a request, which can take long.
+    link: Mutex<Link>,
+    /// Never locked for long. `None` until it is loaded.
+    kept: Mutex<Option<Kept>>,
+}
+
+#[derive(Default)]
+struct Link {
+    session: Option<Session>,
+    rules: RuleFiles,
+    /// When it could not be opened last, and why.
+    failed: Option<(Instant, Problem)>,
+}
+
+/// The rules of git by the file they are in and the folder they are for.
+type RuleFiles = HashMap<(String, String), (Stamp, Arc<Gitignore>)>;
+
+/// What is known of the other Machine, also while it cannot be reached.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Kept {
+    /// As the Vault was last seen. `None` until then.
+    listing: Option<Listing>,
+    /// The stamps that the files had when they were copied. Empty for one that is not listed.
+    copies: BTreeMap<String, Stamp>,
+    /// Why listed Documents were not copied: what `get` returned.
+    #[serde(skip)]
+    refused: BTreeMap<String, u8>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Listing {
+    folders: Vec<String>,
+    files: BTreeMap<String, Stamp>,
+}
+
+impl fmt::Debug for Remote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.place.fmt(f)
+    }
+}
+
+impl PartialEq for Remote {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl Eq for Remote {}
+
+impl Remote {
+    pub fn new(place: Place) -> Self {
+        Self {
+            place,
+            link: Mutex::default(),
+            kept: Mutex::default(),
+        }
+    }
+
+    pub fn host(&self) -> &str {
+        &self.place.host
+    }
+
+    pub fn path(&self) -> &str {
+        &self.place.path
+    }
+
+    pub fn id(&self) -> String {
+        id(&self.place.host, &self.place.path)
+    }
+
+    /// The folder with the copies of this Vault.
+    fn folder(&self) -> PathBuf {
+        self.place.copies.join(hash(&[&self.id()]))
+    }
+
+    /// Where the copy of the file at `path` belongs. Whatever the other Machine calls it, that is in
+    /// a folder of its own, named by a hash: names that differ there may be the same here.
+    pub fn copy(&self, path: &str) -> PathBuf {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = if check_name(name).is_ok() {
+            name.to_owned()
+        } else {
+            // The extension tells which app opens it.
+            let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+            let plain = |it: &&str| {
+                (1..20).contains(&it.len()) && it.chars().all(|c| c.is_ascii_alphanumeric())
+            };
+            match extension.filter(plain) {
+                Some(extension) => format!("file.{extension}"),
+                None => "file".into(),
+            }
+        };
+        self.folder().join(hash(&[path])).join(name)
+    }
+
+    /// Runs `with` on what is known. Never waits for the other Machine.
+    fn kept<T>(&self, with: impl FnOnce(&mut Kept) -> T) -> T {
+        let mut kept = lock(&self.kept);
+        with(kept.get_or_insert_with(|| self.load()))
+    }
+
+    fn load(&self) -> Kept {
+        // Only here, so that nothing brings it back once the Vault was taken off the list.
+        if let Err(error) = create_private(&self.folder()) {
+            eprintln!("{}: {error}", self.folder().display());
+        }
+        let kept = fs::read(self.folder().join("kept.json")).ok();
+        let kept = kept.and_then(|kept| serde_json::from_slice::<Kept>(&kept).ok());
+        let mut kept = kept.unwrap_or_default();
+        kept.copies.retain(|path, stamp| {
+            // The computer may have stopped before all of it was on the disk.
+            let copy = fs::metadata(self.copy(path));
+            copy.is_ok_and(|copy| stamp.length().is_none_or(|length| length == copy.len()))
+        });
+        kept
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let kept = self.kept(|kept| serde_json::to_string(kept))?;
+        let file = self.folder().join("kept.json");
+        let new = temporary_beside(&file);
+        let saved = write_through(&new, &kept).and_then(|()| fs::rename(&new, &file));
+        if saved.is_err() {
+            // It may not even be there.
+            let _ = fs::remove_file(&new);
+        }
+        saved
+    }
+
+    /// The Vault as it was last seen.
+    pub fn last_state(&self) -> Option<State> {
+        self.kept(|kept| kept.listing.as_ref().map(Listing::state))
+    }
+
+    /// Whether the Vault, as it was last seen, has a file at `path`.
+    pub fn lists(&self, path: &str) -> bool {
+        self.kept(|kept| kept.stamp(path).is_some())
+    }
+
+    /// Looks at the Vault, and copies the Documents that changed.
+    pub fn state(&self) -> io::Result<State> {
+        self.connected(true, |session, rules| {
+            let known = self.kept(|kept| kept.listing.clone()).unwrap_or_default();
+            let listing = self.list(session, rules, known.folders)?;
+            let before = self.kept(|kept| kept.clone());
+            let copied = self.copy_changed(session, &listing);
+            let gone = self.kept(|kept| {
+                if copied.is_ok() {
+                    kept.listing = Some(listing.clone());
+                }
+                kept.drop_gone()
+            });
+            if self.kept(|kept| *kept != before) {
+                self.save()?;
+            }
+            for path in gone {
+                // It takes space at most.
+                let _ = self.copy(&path).parent().map(fs::remove_dir_all);
+            }
+            copied.map(|()| listing.state())
+        })
+    }
+
+    fn copy_changed(&self, session: &mut Session, listing: &Listing) -> io::Result<()> {
+        let changed: Vec<_> = self.kept(|kept| {
+            kept.refused.clear();
+            let documents = listing.files.iter();
+            let documents = documents.filter(|(path, stamp)| {
+                is_document(Path::new(path)) && kept.copies.get(*path) != Some(stamp)
+            });
+            documents.collect()
+        });
+        let (short, long): (Vec<_>, Vec<_>) = changed
+            .into_iter()
+            .partition(|(_, stamp)| stamp.length().is_some_and(|length| length <= MAX_BYTES));
+        self.kept(|kept| {
+            for (path, _) in long {
+                kept.copies.remove(path);
+            }
+        });
+        for (path, _) in &short {
+            session.ask(&format!("enter && get {}", quote(&format!("./{path}"))));
+        }
+        for (path, stamp) in short {
+            let status = self.receive(session, path)?;
+            self.kept(|kept| {
+                if status == 0 {
+                    kept.copies.insert(path.clone(), stamp.clone());
+                } else {
+                    kept.copies.remove(path);
+                    kept.refused.insert(path.clone(), status);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Puts the answer to a `get` in place of the copy of the file at `path`, at once.
+    fn receive(&self, session: &mut Session, path: &str) -> io::Result<u8> {
+        let copy = self.copy(path);
+        if let Some(folder) = copy.parent()
+            // Not with those above it: they are gone once the Vault was taken off the list.
+            && let Err(error) = fs::create_dir(folder)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        let new = temporary_beside(&copy);
+        let mut file = fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        // Nobody else's to read, and no program should save to it, since that would be lost.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o400);
+        let received = file
+            .open(&new)
+            .and_then(|mut file| session.answer(&mut file))
+            .and_then(|status| {
+                if status == 0 {
+                    fs::rename(&new, &copy)?;
+                }
+                Ok(status)
+            });
+        if !matches!(received, Ok(0)) {
+            // It may not even be there.
+            let _ = fs::remove_file(&new);
+        }
+        received
+    }
+
+    /// Where the copy of the Document at `path` is. `None` when it is too long to show.
+    pub fn document(&self, path: &str) -> io::Result<Option<PathBuf>> {
+        enum Known {
+            Copied,
+            TooLong,
+            Refused(u8),
+            Unknown,
+        }
+        let known = self.kept(|kept| {
+            let listed = kept.stamp(path).and_then(Stamp::length);
+            if listed.is_some_and(|length| length > MAX_BYTES) {
+                Known::TooLong
+            } else if listed.is_some() && kept.copies.contains_key(path) {
+                Known::Copied
+            } else if let Some(refused) = kept.refused.get(path) {
+                Known::Refused(*refused)
+            } else {
+                Known::Unknown
+            }
+        });
+        match known {
+            Known::Copied => Ok(Some(self.copy(path))),
+            Known::TooLong => Ok(None),
+            Known::Refused(status) => Err(refusal(status, path)),
+            Known::Unknown => self.fetch(path).map(Some),
+        }
+    }
+
+    /// Where the copy of the file at `path` is, which is fetched unless it is up to date. While the
+    /// other Machine cannot be reached, an older copy will do.
+    pub fn fetch(&self, path: &str) -> io::Result<PathBuf> {
+        let copy = self.copy(path);
+        let current = |kept: &Kept| {
+            let stamp = kept.stamp(path);
+            stamp.is_some() && kept.copies.get(path) == stamp
+        };
+        if self.kept(|kept| current(kept)) {
+            return Ok(copy);
+        }
+        let status = self.connected(false, |session, _| {
+            if self.kept(|kept| current(kept)) {
+                // While this waited for its turn.
+                return Ok(0);
+            }
+            let stamp = self.kept(|kept| kept.stamp(path).cloned());
+            session.ask(&format!("enter && get {}", quote(&format!("./{path}"))));
+            let status = self.receive(session, path)?;
+            self.kept(|kept| {
+                if status == 0 {
+                    kept.copies.insert(path.into(), stamp.unwrap_or_default());
+                } else {
+                    kept.copies.remove(path);
+                }
+            });
+            self.save()?;
+            Ok(status)
+        });
+        match status {
+            Ok(0) => Ok(copy),
+            Ok(status) => Err(refusal(status, path)),
+            Err(error)
+                if Problem::of(&error).is_some()
+                    && self.kept(|kept| kept.copies.contains_key(path)) =>
+            {
+                Ok(copy)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Has `work` use the connection, and opens one when there is none. Unless `anew`, not right
+    /// after that failed: many images would each wait for it.
+    fn connected<T>(
+        &self,
+        anew: bool,
+        work: impl Fn(&mut Session, &mut RuleFiles) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut link = lock(&self.link);
+        let Link {
+            session,
+            rules,
+            failed,
+        } = &mut *link;
+        if let Some((when, problem)) = failed
+            && !anew
+            && when.elapsed() < Duration::from_secs(10)
+        {
+            return Err(io::Error::other(problem.clone()));
+        }
+        // One that is open may be dead, as after the computer slept.
+        let mut may_be_dead = session.is_some();
+        loop {
+            let open = match session {
+                Some(open) => open,
+                None => {
+                    let opened = Session::open(&self.place);
+                    *failed = opened
+                        .as_ref()
+                        .err()
+                        .and_then(Problem::of)
+                        .map(|problem| (Instant::now(), problem.clone()));
+                    session.insert(opened?)
+                }
+            };
+            let done = work(open, rules);
+            let problem = done.as_ref().err().and_then(Problem::of);
+            if problem.is_some() || open.asked > 0 {
+                *session = None;
+            }
+            if problem.is_none() || !may_be_dead {
+                return done;
+            }
+            may_be_dead = false;
+        }
+    }
+
+    /// Lists what a Vault shows, by the rules of a local one. It asks for the `known` folders at
+    /// once, so that one request does when no folder is new.
+    fn list(
+        &self,
+        session: &mut Session,
+        rules: &mut RuleFiles,
+        known: Vec<String>,
+    ) -> io::Result<Listing> {
+        let mut seen = Seen::default();
+        let mut need = Need::default();
+        need.folders.extend(known);
+        need.folders.insert(String::new());
+        need.files.extend(session.rule_files.iter().cloned());
+        need.repositories
+            .extend(session.repositories.iter().cloned());
+        loop {
+            session.ask(&need.request());
+            let mut answer = Vec::new();
+            let status = session.answer(&mut answer)?;
+            if status != 0 {
+                return Err(folder_refusal(status, &self.place));
+            }
+            seen.take(need, &answer);
+            need = Need::default();
+            let listing = seen.walk(session, rules, &mut need);
+            if !need.rules.is_empty() {
+                for (file, ..) in &need.rules {
+                    session.ask(&format!("get {}", quote(file)));
+                }
+                for (file, folder, stamp) in std::mem::take(&mut need.rules) {
+                    let mut text = Vec::new();
+                    // One that cannot be read has no rules, as on this computer.
+                    session.answer(&mut text)?;
+                    let matcher = Arc::new(matcher(&folder, &text));
+                    rules.insert((file, folder), (stamp, matcher));
+                }
+            } else if need.is_empty() {
+                session.rule_files = seen.files.into_keys().collect();
+                session.repositories = seen.repositories.into_keys().collect();
+                return Ok(listing);
+            }
+        }
+    }
+}
+
+/// Deletes the copies in the folder `copies` of all Vaults but the `listed` ones, given by host and
+/// path.
+pub fn forget_others<'a>(
+    copies: &Path,
+    listed: impl Iterator<Item = (&'a str, &'a str)>,
+) -> io::Result<()> {
+    let listed: BTreeSet<String> = listed
+        .map(|(host, path)| hash(&[&id(host, path)]))
+        .collect();
+    let folders = match fs::read_dir(copies) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        folders => folders?,
+    };
+    for folder in folders {
+        let folder = folder?;
+        if !listed.contains(&*folder.file_name().to_string_lossy()) {
+            fs::remove_dir_all(folder.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Unlike every path of this computer.
+fn id(host: &str, path: &str) -> String {
+    format!("ssh://{host}/{path}")
+}
+
+impl Kept {
+    fn stamp(&self, path: &str) -> Option<&Stamp> {
+        self.listing.as_ref()?.files.get(path)
+    }
+
+    /// Forgets the copies of files that are gone, and returns their paths.
+    fn drop_gone(&mut self) -> Vec<String> {
+        let Some(listing) = &self.listing else {
+            return Vec::new();
+        };
+        let gone = self
+            .copies
+            .extract_if(.., |path, stamp| {
+                *stamp != Stamp::default() && !listing.files.contains_key(path)
+            })
+            .map(|(path, _)| path);
+        gone.collect()
+    }
+}
+
+impl Listing {
+    fn state(&self) -> State {
+        let folders = self.folders.iter().map(|path| (path, true));
+        let documents = self
+            .files
+            .keys()
+            .filter(|path| is_document(Path::new(path)));
+        let entries = folders.chain(documents.map(|path| (path, false)));
+        let entries = entries.map(|(path, folder)| Entry {
+            path: path.clone(),
+            folder,
+        });
+        State::new(entries.collect(), self.files.clone())
+    }
+}
+
+/// What to ask of the other Machine.
+#[derive(Default)]
+struct Need {
+    /// Paths in the Vault. That itself is empty.
+    folders: BTreeSet<String>,
+    /// Files with rules outside the Vault, by their full paths, and `.git` beside them.
+    files: BTreeSet<String>,
+    /// Folders with a `.git`, by their full paths.
+    repositories: BTreeSet<String>,
+    /// The files with rules to read, the folders they are for, and their stamps.
+    rules: Vec<(String, String, Stamp)>,
+}
+
+/// What the other Machine told of the Vault in one look.
+#[derive(Default)]
+struct Seen {
+    /// The full path of the Vault.
+    top: String,
+    folders: HashMap<String, Folder>,
+    files: BTreeMap<String, Option<Stamp>>,
+    /// The file with the rules of each that are not in the repository.
+    repositories: BTreeMap<String, Option<(String, Stamp)>>,
+}
+
+#[derive(Default)]
+struct Folder {
+    git: bool,
+    ignore: Option<Stamp>,
+    folders: Vec<String>,
+    files: Vec<(String, Stamp)>,
+}
+
+impl Need {
+    fn is_empty(&self) -> bool {
+        self.folders.is_empty() && self.files.is_empty() && self.repositories.is_empty()
+    }
+
+    fn request(&self) -> String {
+        /// So that no command gets more than every system takes.
+        const AT_ONCE: usize = 50;
+        let folders: Vec<_> = self.folders.iter().map(|path| operand(path)).collect();
+        let files = Vec::from_iter(self.files.iter().cloned());
+        let repositories = Vec::from_iter(self.repositories.iter().cloned());
+        let mut request = String::from("enter && { pwd -P\n");
+        for (command, paths) in [
+            ("look", folders),
+            ("each", files),
+            ("excludes", repositories),
+        ] {
+            for paths in paths.chunks(AT_ONCE) {
+                let paths: Vec<_> = paths.iter().map(|path| quote(path)).collect();
+                request += &format!("{command} {}\n", paths.join(" "));
+            }
+        }
+        request + ":\n}"
+    }
+}
+
+/// A folder of the Vault for `find`, which then does not list the folder itself.
+fn operand(folder: &str) -> String {
+    if folder.is_empty() {
+        "./.".into()
+    } else {
+        format!("./{folder}/.")
+    }
+}
+
+impl Seen {
+    /// Adds the `answer` to the request for what was in `need`: the full path of the Vault, then
+    /// records that each start with `//`, which no path holds.
+    fn take(&mut self, need: Need, answer: &[u8]) {
+        let asked: HashMap<String, String> = need
+            .folders
+            .into_iter()
+            .map(|folder| (operand(&folder), folder))
+            .collect();
+        // Also those of which nothing is told: they are empty or cannot be read.
+        for folder in asked.values() {
+            self.folders.entry(folder.clone()).or_default();
+        }
+        self.files
+            .extend(need.files.into_iter().map(|file| (file, None)));
+        self.repositories
+            .extend(need.repositories.into_iter().map(|path| (path, None)));
+        let mut repository = None;
+        for (ix, record) in split(answer, b"//").enumerate() {
+            // A name that is no Unicode is left out, as on this computer.
+            let Ok(record) = str::from_utf8(record) else {
+                continue;
+            };
+            if ix == 0 {
+                self.top = record.strip_suffix('\n').unwrap_or(record).into();
+                continue;
+            }
+            let record = record.strip_suffix("|\n");
+            let Some((kind, path)) = record.and_then(|record| record.split_once('/')) else {
+                continue;
+            };
+            let Some((tag, stamp)) = kind.split_at_checked(1) else {
+                continue;
+            };
+            let regular = stamp.contains("egular");
+            let stamp = Stamp::from(stamp.to_owned());
+            match tag {
+                "a" => {
+                    let path = &format!("/{path}");
+                    if let Some(repository) = repository.take() {
+                        self.repositories
+                            .insert(repository, Some((path.clone(), stamp)));
+                    } else if let Some(file) = self.files.get_mut(path) {
+                        *file = Some(stamp);
+                    }
+                }
+                "x" => repository = Some(format!("/{path}")),
+                _ => {
+                    let Some((parent, name)) = path.rsplit_once('/') else {
+                        continue;
+                    };
+                    let parent = asked.get(parent);
+                    let Some(folder) = parent.and_then(|it| self.folders.get_mut(it)) else {
+                        continue;
+                    };
+                    match name {
+                        ".git" => folder.git = true,
+                        ".gitignore" => folder.ignore = regular.then_some(stamp),
+                        _ if tag == "d" => folder.folders.push(name.into()),
+                        // Not the folder that a symlink leads to.
+                        _ if regular => folder.files.push((name.into(), stamp)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The Vault as far as it was seen. What it takes to go on is in `need`.
+    fn walk(&self, session: &Session, known: &RuleFiles, need: &mut Need) -> Listing {
+        let mut listing = Listing::default();
+        let mut above: Vec<&str> = Vec::new();
+        let mut at = &*self.top;
+        while let Some((parent, _)) = at.rsplit_once('/').filter(|_| at != "/") {
+            at = if parent.is_empty() { "/" } else { parent };
+            above.push(at);
+        }
+        need.files.insert(session.global.clone());
+        for folder in &above {
+            let files = [".git", ".gitignore"].map(|name| join(folder, name));
+            need.files.extend(files);
+        }
+        need.files.retain(|file| !self.files.contains_key(file));
+        if !need.files.is_empty() {
+            return listing;
+        }
+
+        let mut reader = RuleReader {
+            seen: self,
+            known,
+            global: &session.global,
+            need,
+        };
+        let mut rules = None;
+        for folder in above.iter().rev() {
+            let stamp = |name| self.files.get(&join(folder, name)).and_then(Option::as_ref);
+            let git = stamp(".git").is_some();
+            match reader.rules(&rules, folder, stamp(".gitignore"), git) {
+                Some(found) => rules = found,
+                None => return listing,
+            }
+        }
+        let mut left = vec![(String::new(), rules)];
+        while let Some((path, above)) = left.pop() {
+            let Some(folder) = self.folders.get(&path) else {
+                reader.need.folders.insert(path);
+                continue;
+            };
+            let full = if path.is_empty() {
+                self.top.clone()
+            } else {
+                join(&self.top, &path)
+            };
+            let Some(rules) = reader.rules(&above, &full, folder.ignore.as_ref(), folder.git)
+            else {
+                continue;
+            };
+            let shown = |name: &str, folder: bool| {
+                let rules = rules.as_ref();
+                !rules.is_some_and(|rules| rules.ignore(&join(&full, name), folder))
+            };
+            let within = |name: &str| {
+                if path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{path}/{name}")
+                }
+            };
+            for (name, stamp) in &folder.files {
+                if shown(name, false) {
+                    listing.files.insert(within(name), stamp.clone());
+                }
+            }
+            for name in &folder.folders {
+                if shown(name, true) {
+                    listing.folders.push(within(name));
+                    left.push((within(name), rules.clone()));
+                }
+            }
+        }
+        listing.folders.sort();
+        listing
+    }
+}
+
+/// Puts together the rules for each folder.
+struct RuleReader<'a> {
+    seen: &'a Seen,
+    known: &'a RuleFiles,
+    /// The file with the rules for all repositories of the user.
+    global: &'a str,
+    need: &'a mut Need,
+}
+
+/// `None` where there are none.
+type FolderRules = Option<Rc<Rules>>;
+
+impl RuleReader<'_> {
+    /// The rules in the `folder`, given those `above`, the stamp of its `.gitignore`, and whether
+    /// it is a repository. `None` when something has to be read before.
+    fn rules(
+        &mut self,
+        above: &FolderRules,
+        folder: &str,
+        ignore: Option<&Stamp>,
+        repository: bool,
+    ) -> Option<FolderRules> {
+        if ignore.is_none() && !repository {
+            return Some(above.clone());
+        }
+        let own = ignore.map(|stamp| self.read(&join(folder, ".gitignore"), folder, stamp));
+        let repository = repository.then(|| {
+            let seen = self.seen;
+            let Some(excluded) = seen.repositories.get(folder) else {
+                self.need.repositories.insert(folder.into());
+                return None;
+            };
+            let excluded = excluded.as_ref().map(|(file, stamp)| (&**file, stamp));
+            let global = seen.files.get(self.global).and_then(Option::as_ref);
+            let global = global.map(|stamp| (self.global, stamp));
+            let files = excluded.into_iter().chain(global);
+            let read: Vec<_> = files
+                .map(|(file, stamp)| self.read(file, folder, stamp))
+                .collect();
+            read.into_iter().collect::<Option<Vec<_>>>()
+        });
+        let rules = Rules {
+            parent: above.clone(),
+            own: match own {
+                Some(own) => Some(own?),
+                None => None,
+            },
+            repository: match repository {
+                Some(repository) => Some(repository?),
+                None => None,
+            },
+        };
+        Some(Some(Rc::new(rules)))
+    }
+
+    fn read(&mut self, file: &str, folder: &str, stamp: &Stamp) -> Option<Arc<Gitignore>> {
+        let key = (file.to_owned(), folder.to_owned());
+        match self.known.get(&key) {
+            Some((read, rules)) if read == stamp => Some(rules.clone()),
+            _ => {
+                self.need.rules.push((key.0, key.1, stamp.clone()));
+                None
+            }
+        }
+    }
+}
+
+/// The rules of git that hold in a folder, besides those of the folders above.
+struct Rules {
+    parent: Option<Rc<Rules>>,
+    /// Those of its `.gitignore`.
+    own: Option<Arc<Gitignore>>,
+    /// Where it is a repository, those for all of it, the more important first.
+    repository: Option<Vec<Arc<Gitignore>>>,
+}
+
+impl Rules {
+    fn ignore(&self, path: &str, folder: bool) -> bool {
+        let verdict = |rules: &Arc<Gitignore>| match rules.matched(path, folder) {
+            Match::None => None,
+            Match::Ignore(_) => Some(true),
+            Match::Whitelist(_) => Some(false),
+        };
+        let mut found = None;
+        let mut at = Some(self);
+        while let Some(rules) = at {
+            found = found.or_else(|| rules.own.as_ref().and_then(verdict));
+            if let Some(others) = &rules.repository {
+                return found
+                    .or_else(|| others.iter().find_map(verdict))
+                    .unwrap_or(false);
+            }
+            at = rules.parent.as_deref();
+        }
+        // In no repository.
+        false
+    }
+}
+
+/// The rules for the `folder` in the `text`.
+fn matcher(folder: &str, text: &[u8]) -> Gitignore {
+    let mut rules = GitignoreBuilder::new(folder);
+    let text = String::from_utf8_lossy(text);
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        // A line that means nothing is skipped, as git does.
+        let _ = rules.add_line(None, line);
+    }
+    rules.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+fn join(folder: &str, name: &str) -> String {
+    format!("{}/{name}", folder.trim_end_matches('/'))
+}
+
+fn split<'a>(text: &'a [u8], by: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let mut left = Some(text);
+    std::iter::from_fn(move || {
+        let text = left?;
+        let Some(at) = find(text, by) else {
+            left = None;
+            return Some(text);
+        };
+        left = Some(&text[at + by.len()..]);
+        Some(&text[..at])
+    })
+}
+
+fn find(text: &[u8], part: &[u8]) -> Option<usize> {
+    text.windows(part.len()).position(|window| window == part)
+}
+
+/// One word of a POSIX shell command, taken literally.
+fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// Why the file at `path` was not copied.
+fn refusal(status: u8, path: &str) -> io::Error {
+    match status {
+        MISSING => io::Error::new(
+            io::ErrorKind::NotFound,
+            tr(
+                format!("“{path}” is not there."),
+                format!("“{path}”가 없습니다."),
+            ),
+        ),
+        NOT_A_FILE => io::Error::other(tr(
+            format!("“{path}” is no file. Of another machine, only files can be opened."),
+            format!("“{path}”는 파일이 아닙니다. 다른 컴퓨터에서는 파일만 열 수 있습니다."),
+        )),
+        _ => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr(
+                format!("The other machine does not let you read “{path}”."),
+                format!("다른 컴퓨터에서 “{path}”를 읽을 권한이 없습니다."),
+            ),
+        ),
+    }
+}
+
+/// Why the folder of the Vault was not listed.
+fn folder_refusal(status: u8, place: &Place) -> io::Error {
+    let Place { host, path, .. } = place;
+    match status {
+        MISSING => io::Error::new(
+            io::ErrorKind::NotFound,
+            tr(
+                format!("{host} has no folder {path}."),
+                format!("{host}에 {path} 폴더가 없습니다."),
+            ),
+        ),
+        NOT_A_FILE => io::Error::new(
+            io::ErrorKind::NotADirectory,
+            tr(
+                format!("{path} on {host} is no folder."),
+                format!("{host}의 {path}는 폴더가 아닙니다."),
+            ),
+        ),
+        DENIED => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            tr(
+                format!("{host} does not let you read {path}."),
+                format!("{host}의 {path}를 읽을 권한이 없습니다."),
+            ),
+        ),
+        _ => io::Error::other(format!("{host}: {path}: {status}")),
+    }
+}
+
+/// Why the other Machine could not be used.
+#[derive(Clone, Debug)]
+pub struct Problem {
+    pub kind: ProblemKind,
+    host: String,
+    /// What `ssh` or the system said.
+    said: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProblemKind {
+    NoSsh,
+    HostKey,
+    Authentication,
+    Unreachable,
+    /// It lets the user in, but has no shell or lacks a command.
+    Unusable,
+    Lost,
+    Silent,
+}
+
+impl Problem {
+    /// That behind an `error`, if there is one.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    /// Whether only the user can mend it. Asking again and again could get the user locked out.
+    pub fn lasts(&self) -> bool {
+        matches!(
+            self.kind,
+            ProblemKind::HostKey | ProblemKind::Authentication
+        )
+    }
+}
+
+impl std::error::Error for Problem {}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let host = &self.host;
+        let why = match self.kind {
+            ProblemKind::NoSsh => tr(
+                "The program ssh was not found on this computer. Install OpenSSH.",
+                "이 컴퓨터에서 ssh 프로그램을 찾을 수 없습니다. OpenSSH를 설치하세요.",
+            )
+            .to_owned(),
+            ProblemKind::HostKey => tr(
+                format!(
+                    "The host key of {host} is unknown or has changed. Run ssh {host} in a \
+                     terminal once and check the key."
+                ),
+                format!(
+                    "{host}의 호스트 키를 모르거나 키가 바뀌었습니다. 터미널에서 ssh {host}를 한 번 \
+                     실행해 키를 확인하세요."
+                ),
+            ),
+            ProblemKind::Authentication => tr(
+                format!(
+                    "{host} did not let you in. The app never asks for a password: set up a key, \
+                     and add one with a passphrase to the SSH agent."
+                ),
+                format!(
+                    "{host}에 로그인하지 못했습니다. 앱은 비밀번호를 묻지 않습니다. SSH 키를 \
+                     설정하고, 암호가 있는 키는 SSH agent에 추가하세요."
+                ),
+            ),
+            ProblemKind::Unreachable => tr(
+                format!("{host} cannot be reached. Check the network and the host name."),
+                format!("{host}에 연결할 수 없습니다. 네트워크와 호스트 이름을 확인하세요."),
+            ),
+            ProblemKind::Unusable => tr(
+                format!("{host} has no POSIX shell, or lacks a command that the app needs."),
+                format!("{host}에 POSIX shell이나 앱에 필요한 명령이 없습니다."),
+            ),
+            ProblemKind::Lost => tr(
+                format!("The connection to {host} was lost."),
+                format!("{host}와의 연결이 끊겼습니다."),
+            ),
+            ProblemKind::Silent => tr(
+                format!("{host} does not answer."),
+                format!("{host}가 응답하지 않습니다."),
+            ),
+        };
+        f.write_str(&why)?;
+        if !self.said.is_empty() {
+            write!(f, " ({})", self.said)?;
+        }
+        Ok(())
+    }
+}
+
+/// A shell on the other Machine.
+struct Session {
+    host: String,
+    ssh: Child,
+    /// Written on a thread of its own: the other Machine may stop reading.
+    input: Sender<Vec<u8>>,
+    output: Receiver<Vec<u8>>,
+    errors: Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+    /// What was received and belongs to no answer yet.
+    received: Vec<u8>,
+    /// Ends each answer. Random, so that no file holds it.
+    end: String,
+    /// How many requests have no answer yet.
+    asked: usize,
+    /// Whether it ever answered.
+    works: bool,
+    /// The file with the ignore rules for all repositories of the user.
+    global: String,
+    /// What the last look took besides the folders of the Vault.
+    rule_files: Vec<String>,
+    repositories: Vec<String>,
+}
+
+impl Session {
+    fn open(place: &Place) -> io::Result<Self> {
+        let mut command = Command::new(&place.ssh);
+        // No terminal, and nothing to ask the user.
+        command.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+        // Notices that the other Machine is gone, also between requests.
+        command.args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]);
+        // What the user configured for sessions in a terminal.
+        command.args(["-o", "ClearAllForwardings=yes", "-o", "RemoteCommand=none"]);
+        // Every login shell understands this one line.
+        command.args(["--", &place.host, "exec sh"]);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // CREATE_NO_WINDOW: no console flashes up.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        let mut ssh = command.spawn().map_err(|error| {
+            let kind = match error.kind() {
+                io::ErrorKind::NotFound => ProblemKind::NoSsh,
+                _ => return error,
+            };
+            io::Error::other(Problem {
+                kind,
+                host: place.host.clone(),
+                said: String::new(),
+            })
+        })?;
+        let (input, requests) = channel::<Vec<u8>>();
+        if let Some(mut stdin) = ssh.stdin.take() {
+            thread::spawn(move || {
+                for request in requests {
+                    // The end of the output tells of it.
+                    if stdin.write_all(&request).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let (send, output) = sync_channel(64);
+        if let Some(stdout) = ssh.stdout.take() {
+            thread::spawn(move || drain(stdout, |part| send.send(part.to_vec()).is_ok()));
+        }
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stderr) = ssh.stderr.take() {
+            let errors = errors.clone();
+            thread::spawn(move || {
+                drain(stderr, |part| {
+                    let mut errors = lock(&errors);
+                    errors.extend_from_slice(part);
+                    // The end is what tells.
+                    let extra = errors.len().saturating_sub(16 * 1024);
+                    errors.drain(..extra);
+                    true
+                });
+            });
+        }
+        let random = || RandomState::new().build_hasher().finish();
+        let mut session = Self {
+            host: place.host.clone(),
+            ssh,
+            input,
+            output,
+            errors,
+            timeout: place.timeout,
+            received: Vec::new(),
+            end: format!("\nmarkcenter-{:016x}{:016x} ", random(), random()),
+            asked: 0,
+            works: false,
+            global: String::new(),
+            rule_files: Vec::new(),
+            repositories: Vec::new(),
+        };
+        // Whatever the login shell prints comes before this answer.
+        session.ask(":");
+        session.answer(&mut io::sink())?;
+        let folder = match place.path.strip_prefix('~') {
+            // Left for the shell to replace.
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                let rest = rest.trim_start_matches('/');
+                if rest.is_empty() {
+                    "~".into()
+                } else {
+                    format!("~/{}", quote(rest))
+                }
+            }
+            _ => quote(&place.path),
+        };
+        session.ask(&format!("vault={folder}\n{SETUP}"));
+        let mut global = Vec::new();
+        let status = session.answer(&mut global)?;
+        if status != 0 {
+            let missing = (status == CANNOT_LIST).then_some("find, stat, ls");
+            return Err(session.problem(ProblemKind::Unusable, missing.unwrap_or_default()));
+        }
+        let global = String::from_utf8_lossy(&global);
+        session.global = global.strip_suffix('\n').unwrap_or(&global).into();
+        Ok(session)
+    }
+
+    fn problem(&self, kind: ProblemKind, said: &str) -> io::Error {
+        io::Error::other(Problem {
+            kind,
+            host: self.host.clone(),
+            said: said.into(),
+        })
+    }
+
+    /// Has the shell run the `request`, without waiting. Its `answer` comes after those before.
+    fn ask(&mut self, request: &str) {
+        let end = self.end.trim();
+        let request =
+            format!("{{ {request}\n}} </dev/null 2>/dev/null; printf '\\n%s %s\\n' {end} $?\n");
+        self.asked += 1;
+        // The end of the output tells when it fails.
+        let _ = self.input.send(request.into_bytes());
+    }
+
+    /// Writes what the oldest open request printed `into` something. Returns its status.
+    fn answer(&mut self, into: &mut dyn Write) -> io::Result<u8> {
+        loop {
+            let end = self.end.as_bytes();
+            if let Some(at) = find(&self.received, end) {
+                let status = &self.received[at + end.len()..];
+                if let Some(length) = status.iter().position(|byte| *byte == b'\n') {
+                    let status = str::from_utf8(&status[..length]).ok();
+                    let status = status.and_then(|status| status.parse().ok()).unwrap_or(1);
+                    into.write_all(&self.received[..at])?;
+                    self.received.drain(..at + end.len() + length + 1);
+                    self.asked -= 1;
+                    self.works = true;
+                    return Ok(status);
+                }
+                into.write_all(&self.received[..at])?;
+                self.received.drain(..at);
+            } else {
+                // All but what may be the start of the end.
+                let sure = self.received.len().saturating_sub(end.len());
+                into.write_all(&self.received[..sure])?;
+                self.received.drain(..sure);
+            }
+            match self.output.recv_timeout(self.timeout) {
+                Ok(part) => self.received.extend(part),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(self.problem(ProblemKind::Silent, ""));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(self.ended()),
+            }
+        }
+    }
+
+    /// Why there is no more output.
+    fn ended(&mut self) -> io::Error {
+        let until = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            match self.ssh.try_wait() {
+                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(10)),
+                Ok(status) => break status.and_then(|status| status.code()),
+                Err(_) => break None,
+            }
+        };
+        // For the thread that reads them.
+        thread::sleep(Duration::from_millis(50));
+        let errors = lock(&self.errors).clone();
+        let errors = String::from_utf8_lossy(&errors);
+        let lines: Vec<String> = errors
+            .lines()
+            .map(|line| line.chars().filter(|c| !c.is_control()).collect())
+            .filter(|line: &String| !line.trim().is_empty())
+            .collect();
+        let said = lines[lines.len().saturating_sub(3)..].join(" ");
+        let kind = if self.works {
+            ProblemKind::Lost
+        } else if status != Some(255) {
+            ProblemKind::Unusable
+        } else if errors.contains("Host key verification failed") {
+            ProblemKind::HostKey
+        } else if errors.contains("Permission denied (")
+            || errors.contains("Too many authentication failures")
+        {
+            ProblemKind::Authentication
+        } else {
+            ProblemKind::Unreachable
+        };
+        self.problem(kind, &said)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // It may have ended by itself.
+        let _ = self.ssh.kill();
+        let _ = self.ssh.wait();
+    }
+}
+
+/// Gives all that is read from the `pipe` to `take`, until that has enough.
+fn drain(mut pipe: impl Read, mut take: impl FnMut(&[u8]) -> bool) {
+    let mut part = vec![0; 64 * 1024];
+    loop {
+        match pipe.read(&mut part) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Ok(length) if length > 0 && take(&part[..length]) => {}
+            _ => return,
+        }
+    }
+}
+
+/// Creates a folder that only the user can look into, with those above it.
+fn create_private(folder: &Path) -> io::Result<()> {
+    let mut create = fs::DirBuilder::new();
+    create.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+    create.create(folder)
+}
+
+/// Also after a panic elsewhere: what it holds is whole.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

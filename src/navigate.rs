@@ -265,7 +265,7 @@ impl Markcenter {
             return;
         };
         // The editor may show the Document although the view never did.
-        if self.navigation.reading || self.layout.mode != Mode::Edit && !self.is_settled(cx) {
+        if self.navigation.reading || self.mode() != Mode::Edit && !self.is_settled(cx) {
             return;
         }
         let to = Destination::of_url(url);
@@ -274,7 +274,7 @@ impl Markcenter {
                 let exists = if self.shows(&document) {
                     Ok(())
                 } else {
-                    vault.join(&document).metadata().map(|_| ())
+                    vault.find(&document)
                 };
                 match exists {
                     Ok(()) => {
@@ -283,6 +283,11 @@ impl Markcenter {
                         }
                         let position = heading.map_or(Position::Top, Position::Heading);
                         self.go(document, position, cx);
+                        return;
+                    }
+                    // It may be hidden there.
+                    Err(_) if vault.host().is_some() => {
+                        self.look_for(document, heading, window, cx);
                         return;
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -306,7 +311,7 @@ impl Markcenter {
                 format!("이름이 “{name}”인 문서가 없습니다."),
             )),
             Lead::Other(target) => {
-                media::open_target(vault, target, window, cx);
+                media::open_target(vault.clone(), target, window, cx);
                 return;
             }
         };
@@ -353,7 +358,7 @@ impl Markcenter {
         self.navigation.update_rows(&list, view.row_count());
         let rendered = text.read(cx).rendered_text();
         // `place_caret` does it while the editor is in the place of the view.
-        if self.layout.mode != Mode::Edit
+        if self.mode() != Mode::Edit
             // Else the view is of an earlier text.
             && document.read(cx).changes == *changes
             && let Some(position) = self.navigation.going.take()
@@ -395,7 +400,7 @@ impl Markcenter {
                     let headings = headings(&open.document.text());
                     fragment.find(&headings).map(|heading| heading.at)
                 };
-                if self.layout.mode == Mode::Edit && found.is_none() {
+                if self.mode() == Mode::Edit && found.is_none() {
                     notify_no_heading(fragment, cx);
                 }
                 Some(found.unwrap_or(0))
@@ -406,7 +411,7 @@ impl Markcenter {
             document.update(cx, |document, cx| document.go_to(at, cx));
         }
         self.scrolling = Scrolling::default();
-        if self.layout.mode == Mode::Edit {
+        if self.mode() == Mode::Edit {
             self.navigation.going = None;
             if let Position::Left(spot) = going {
                 self.scrolling.place(spot);

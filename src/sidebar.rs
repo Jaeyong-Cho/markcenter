@@ -1,7 +1,5 @@
 //! What the left panel holds: the choice of the Vault and the tree of the open one.
 
-use std::path::Path;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
@@ -15,9 +13,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markcenter::language::tr;
+use markcenter::vault::{Address, Vault};
 
 use crate::open::Listing;
-use crate::{Markcenter, files};
+use crate::{Markcenter, files, other_machine, vault_at};
 
 /// Width of one level of indent, which is also where its guide line runs.
 const INDENT: f32 = 16.;
@@ -25,12 +24,21 @@ const INDENT: f32 = 16.;
 pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
     let listing = match &this.listing {
         _ if this.opened_vault().is_none() => None,
-        Listing::Loading => None,
-        Listing::Failed(error) => Some(problem(
-            tr("The folder cannot be read.", "폴더를 읽을 수 없습니다."),
-            error,
-            cx,
-        )),
+        Listing::Loading => this
+            .opened_vault()
+            .and_then(Vault::host)
+            .map(|host| note(cx).child(tr(format!("Reading {host}…"), format!("{host} 읽는 중…")))),
+        Listing::Failed(error) => Some(
+            problem(
+                tr("The folder cannot be read.", "폴더를 읽을 수 없습니다."),
+                error,
+                cx,
+            )
+            .children(
+                this.is_read_only()
+                    .then(|| div().pt_1().child(other_machine::try_again(cx))),
+            ),
+        ),
         Listing::Listed if this.tree.read(cx).entry(0).is_none() => Some(note(cx).child(tr(
             "There are no documents here.",
             "여기에는 문서가 없습니다.",
@@ -44,7 +52,7 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
                     })
                     .context_menu({
                         let app = cx.entity();
-                        move |_, entry, menu, window, _| files::menu(menu, &app, entry, window)
+                        move |_, entry, menu, window, cx| files::menu(menu, &app, entry, window, cx)
                     }),
                 ),
             )
@@ -59,7 +67,10 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
             h_flex()
                 .px_1()
                 .child(div().flex_1().min_w_0().child(switcher(this, cx)))
-                .children(matches!(this.listing, Listing::Listed).then(|| files::buttons(cx))),
+                .children(
+                    (matches!(this.listing, Listing::Listed) && !this.is_read_only())
+                        .then(|| files::buttons(cx)),
+                ),
         )
         .children(this.list_problem.as_ref().map(|error| {
             let file = this.vault_list.file.display();
@@ -91,7 +102,9 @@ fn problem(what: impl Into<SharedString>, error: &std::io::Error, cx: &App) -> D
 
 /// The name of the open Vault, which opens a menu with the others.
 fn switcher(this: &Markcenter, cx: &Context<Markcenter>) -> impl IntoElement {
-    let name = this.opened_vault().map(vault_name);
+    let name = this
+        .opened_vault()
+        .map(|vault| vault_name(&vault.address()));
     let app = cx.entity();
     Button::new("vault")
         .ghost()
@@ -117,11 +130,15 @@ fn switcher(this: &Markcenter, cx: &Context<Markcenter>) -> impl IntoElement {
 
 fn vault_menu(menu: PopupMenu, app: &Entity<Markcenter>, window: &Window, cx: &App) -> PopupMenu {
     let this = app.read(cx);
-    let open = this.opened_vault();
-    let menu = this.vaults.iter().fold(menu, |menu, folder| {
-        let (name, path) = (vault_name(folder), folder.display().to_string());
+    let open = this.opened_vault().map(Vault::address);
+    let menu = this.vaults.iter().fold(menu, |menu, vault| {
+        let (name, path) = (vault_name(vault), vault.path.display().to_string());
+        let path = match &vault.host {
+            Some(host) => format!("{host}: {path}"),
+            None => path,
+        };
         let label = format!("{name}, {path}");
-        let folder = folder.clone();
+        let vault = vault.clone();
         menu.item(
             PopupMenuItem::element({
                 move |_, cx| {
@@ -134,10 +151,10 @@ fn vault_menu(menu: PopupMenu, app: &Entity<Markcenter>, window: &Window, cx: &A
                 }
             })
             .accessibility_label(label)
-            .checked(Some(&*folder) == open)
+            .checked(Some(&vault) == open.as_ref())
             .on_click(window.listener_for(app, move |this, _, _, cx| {
-                if this.opened_vault() != Some(&*folder) {
-                    this.open_vault(folder.clone(), None, cx);
+                if this.opened_vault().map(Vault::address).as_ref() != Some(&vault) {
+                    this.open_vault(vault_at(vault.clone()), None, cx);
                 }
             })),
         )
@@ -150,7 +167,14 @@ fn vault_menu(menu: PopupMenu, app: &Entity<Markcenter>, window: &Window, cx: &A
                     this.add_vault(window, cx);
                 })),
         )
-        .when_some(open.map(vault_name), |menu, name| {
+        .item(
+            PopupMenuItem::new(other_machine::add_label())
+                .icon(IconName::Server)
+                .on_click(window.listener_for(app, |this, _, window, cx| {
+                    this.ask_for_other_machine(window, cx);
+                })),
+        )
+        .when_some(open.as_ref().map(vault_name), |menu, name| {
             menu.item(
                 PopupMenuItem::new(tr(
                     format!("Remove “{name}” from the list"),
@@ -158,14 +182,19 @@ fn vault_menu(menu: PopupMenu, app: &Entity<Markcenter>, window: &Window, cx: &A
                 ))
                 .icon(IconName::FolderMinus)
                 .on_click(window.listener_for(app, |this, _, window, cx| {
-                    this.remove_vault(window, cx);
+                    this.ask_to_remove_vault(window, cx);
                 })),
             )
         })
 }
 
-/// What a Vault is called: the name of its folder.
-fn vault_name(folder: &Path) -> SharedString {
+/// What a Vault is called: the name of its folder. A home folder on another Machine is called as
+/// that.
+fn vault_name(vault: &Address) -> SharedString {
+    let folder = &vault.path;
+    if let Some(host) = vault.host.as_ref().filter(|_| folder.as_os_str() == "~") {
+        return host.into();
+    }
     // The root of a disk has none.
     let name = folder.file_name().unwrap_or(folder.as_os_str());
     name.to_string_lossy().into_owned().into()

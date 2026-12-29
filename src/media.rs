@@ -2,17 +2,21 @@
 
 use std::collections::HashSet;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::{fs, io};
+use std::time::Duration;
+use std::{hash, io};
 
 use data_url::DataUrl;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::http_client::http::HeaderValue;
 use gpui_kit::http_client::{AsyncBody, HttpClient, Request, Response, Url};
 use gpui_kit::*;
 use markcenter::language::tr;
 use markcenter::target::Target;
+use markcenter::vault::Vault;
 use smol::io::AsyncReadExt as _;
 use smol::process::Command;
 
@@ -22,22 +26,47 @@ use crate::open::notify;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Opens the `target` of a link, which is no Document, in its own app.
-pub fn open_target(vault: &Path, target: Target, window: &mut Window, cx: &mut App) {
-    let opened = match target {
+pub fn open_target(vault: Vault, target: Target, window: &mut Window, cx: &mut App) {
+    match target {
         Target::Web(url) => {
             cx.open_url(&url);
-            Ok(())
         }
-        Target::InVault(path) => {
-            let file = vault.join(path);
-            // The system reports no failure.
-            fs::metadata(&file).map(|_| cx.open_with_system(&file))
-        }
-        Target::OutOfReach => Err(out_of_reach()),
-    };
-    if let Err(error) = opened {
-        not_opened(&error, window, cx);
+        Target::InVault(path) => open_file(vault, path, window, cx),
+        Target::OutOfReach => not_opened(&out_of_reach(), window, cx),
     }
+}
+
+/// Opens the file at `path` in the `vault` in its own app. Of one on another Machine that is a copy.
+pub fn open_file(vault: Vault, path: String, window: &Window, cx: &App) {
+    /// How long to fetch it before saying so.
+    const PATIENCE: Duration = Duration::from_secs(1);
+    let fetching = tr(format!("Fetching “{path}”…"), format!("“{path}” 받는 중…"));
+    let mut file = smol::unblock(move || vault.fetch(&path));
+    window
+        .spawn(cx, async move |cx| {
+            let soon = async { Some((&mut file).await) };
+            let late = async {
+                cx.background_executor().timer(PATIENCE).await;
+                None
+            };
+            let file = match smol::future::or(soon, late).await {
+                Some(file) => file,
+                None => {
+                    // Fails only once the window is gone.
+                    let _ = cx.update(|window, cx| {
+                        window.push_notification(Notification::info(fetching), cx);
+                    });
+                    file.await
+                }
+            };
+            // Fails only once the window is gone.
+            let _ = cx.update(|window, cx| match file {
+                // The system reports no failure.
+                Ok(file) => cx.open_with_system(&file),
+                Err(error) => not_opened(&error, window, cx),
+            });
+        })
+        .detach();
 }
 
 pub fn not_opened(error: &io::Error, window: &mut Window, cx: &mut App) {
@@ -53,54 +82,109 @@ fn out_of_reach() -> io::Error {
 }
 
 /// The image at the `url` written in `document`.
-pub fn image(vault: &Path, document: &str, url: &SharedUri) -> ImageSource {
+pub fn image(vault: Option<&Vault>, document: &str, url: &SharedUri) -> ImageSource {
     if url.starts_with("data:") {
         let url = url.clone();
         return ImageSource::from(move |window: &mut Window, cx: &mut App| {
             window.use_asset::<Embedded>(&url, cx)
         });
     }
-    let image: Resource = match Target::of(document, url) {
-        Target::Web(url) => SharedUri::from(url).into(),
-        Target::InVault(path) => vault.join(path).into(),
-        Target::OutOfReach => {
+    let image: Resource = match (Target::of(document, url), vault) {
+        (Target::Web(url), _) => SharedUri::from(url).into(),
+        (Target::InVault(path), Some(vault)) if vault.host().is_some() => {
+            let copy = Copied {
+                vault: vault.clone(),
+                path,
+            };
+            return ImageSource::from(move |window: &mut Window, cx: &mut App| {
+                cx.default_global::<Stale>().copies.insert(copy.clone());
+                match window.use_asset::<Copied>(&copy, cx)? {
+                    Ok(file) => load(&Resource::Path(file), window, cx),
+                    Err(error) => Some(Err(error)),
+                }
+            });
+        }
+        (Target::InVault(path), Some(vault)) => vault.file(&path).into(),
+        _ => {
             return ImageSource::from(|_: &mut Window, _: &mut App| {
                 Some(Err(out_of_reach().into()))
             });
         }
     };
-    ImageSource::from(move |window: &mut Window, cx: &mut App| {
-        let loaded = window.use_asset::<ImgResourceLoader>(&image, cx)?;
-        if loaded.is_err() || matches!(image, Resource::Path(_)) {
-            cx.default_global::<Stale>().0.insert(image.clone());
-        }
-        Some(loaded)
-    })
+    ImageSource::from(move |window: &mut Window, cx: &mut App| load(&image, window, cx))
+}
+
+fn load(
+    image: &Resource,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+    let loaded = window.use_asset::<ImgResourceLoader>(image, cx)?;
+    if loaded.is_err() || matches!(image, Resource::Path(_)) {
+        let stale = cx.default_global::<Stale>();
+        stale.images.insert(image.clone());
+    }
+    Some(loaded)
+}
+
+/// Fetches an image from another Machine. Gives the file with the copy.
+#[derive(Clone, PartialEq, Eq)]
+struct Copied {
+    vault: Vault,
+    path: String,
+}
+
+impl hash::Hash for Copied {
+    fn hash<H: hash::Hasher>(&self, state: &mut H) {
+        self.vault.id().hash(state);
+        self.path.hash(state);
+    }
+}
+
+impl Asset for Copied {
+    type Source = Self;
+    type Output = Result<Arc<std::path::Path>, ImageCacheError>;
+
+    fn load(source: Self, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        smol::unblock(move || Ok(source.vault.fetch(&source.path)?.into()))
+    }
 }
 
 /// The images to load again for the next Document: files, which may change, and those that failed.
 #[derive(Default)]
-struct Stale(HashSet<Resource>);
+struct Stale {
+    images: HashSet<Resource>,
+    /// Those that may have to be fetched again before.
+    copies: HashSet<Copied>,
+}
 
 impl Global for Stale {}
 
 /// Has images that may have changed load again when they are next drawn.
 pub fn refresh_images(cx: &mut App) {
-    let images = mem::take(&mut cx.default_global::<Stale>().0);
-    load_again(images, cx);
+    let stale = mem::take(cx.default_global::<Stale>());
+    load_again(stale, cx);
 }
 
 /// Has the images in the `files` load again when they are next drawn.
 pub fn refresh_files(files: &HashSet<PathBuf>, cx: &mut App) {
-    let stale = &mut cx.default_global::<Stale>().0;
+    let stale = cx.default_global::<Stale>();
     let changed =
         |image: &Resource| matches!(image, Resource::Path(file) if files.contains(&**file));
-    let images = stale.extract_if(changed).collect();
-    load_again(images, cx);
+    let images = stale.images.extract_if(changed).collect();
+    #[allow(clippy::mutable_key_type, reason = "only where the Vault is counts")]
+    let copies = {
+        let changed = |copy: &Copied| files.contains(&copy.vault.file(&copy.path));
+        stale.copies.extract_if(changed).collect()
+    };
+    load_again(Stale { images, copies }, cx);
 }
 
-fn load_again(images: HashSet<Resource>, cx: &mut App) {
-    for image in images {
+fn load_again(stale: Stale, cx: &mut App) {
+    for copy in stale.copies {
+        cx.remove_asset::<Copied>(&copy);
+    }
+    for image in stale.images {
         if let Some(Ok(loaded)) = cx.fetch_asset::<ImgResourceLoader>(&image) {
             cx.drop_image(loaded, None);
         }
