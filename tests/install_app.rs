@@ -168,6 +168,10 @@ mod macos {
     fn release(computer: &Computer, content: &str) {
         fs::create_dir_all(computer.path("target/release")).unwrap();
         fs::write(computer.path("target/release/markcenter"), content).unwrap();
+        bundle(computer);
+    }
+
+    fn bundle(computer: &Computer) {
         run(Command::new("scripts/bundle-macos.sh")
             .arg(computer.path("release"))
             .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -186,6 +190,35 @@ mod macos {
         assert_eq!(computer.read(PROGRAM), "second");
         let left = fs::read_dir(computer.path("Applications")).unwrap().count();
         assert_eq!(left, 1, "only the app may be left");
+    }
+
+    /// However the user copies it, the Finder included.
+    #[test]
+    fn the_image_holds_the_app_as_it_was_signed_and_a_link_to_the_folder_for_it() {
+        let computer = mac();
+        // A real program, whose signature is in its file.
+        let program = std::env::current_exe().unwrap();
+        fs::create_dir_all(computer.path("target/release")).unwrap();
+        fs::copy(program, computer.path("target/release/markcenter")).unwrap();
+        bundle(&computer);
+        let volume = computer.path("volume");
+        run(Command::new("hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint"])
+            .arg(&volume)
+            .arg(computer.path("release/markcenter-macos-arm64.dmg")));
+
+        let folder = fs::read_link(volume.join("Applications"));
+        let verified = Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(volume.join("markcenter.app"))
+            .output();
+
+        run(Command::new("hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&volume));
+        assert_eq!(folder.unwrap(), Path::new("/Applications"));
+        let verified = verified.unwrap();
+        assert!(verified.status.success(), "{verified:?}");
     }
 
     #[test]
