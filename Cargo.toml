@@ -31,7 +31,7 @@ toml = "1"
 # Writes the file that the user also edits, keeping its comments.
 toml_edit = "0.25"
 # Its last release: it is no longer maintained. Used in one place, `Trash` in src/vault.rs.
-trash = "5"
+trash = "=5.4.2"
 
 [build-dependencies]
 embed-resource = "3"
