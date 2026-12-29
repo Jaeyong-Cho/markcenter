@@ -1,5 +1,6 @@
 //! Opening Vaults and Documents.
 
+use std::collections::HashSet;
 use std::io;
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
@@ -105,8 +106,16 @@ impl Markcenter {
         if let Some(document) = document {
             self.open_document(document, cx);
         }
+        self.refresh(None, cx);
+    }
+
+    /// Lists the open Vault again, and shows the item at the path `show` in the tree.
+    pub fn refresh(&mut self, show: Option<String>, cx: &mut Context<Self>) {
+        let Some(vault) = self.opened_vault().map(Vault::local) else {
+            return;
+        };
         let entries = cx.background_spawn(async move {
-            let entries = Vault::local(folder).entries()?;
+            let entries = vault.entries()?;
             let documents = entries.iter().filter(|entry| !entry.folder);
             let documents = Documents::new(documents.map(|entry| entry.path.clone()).collect());
             Ok((entries, documents))
@@ -117,7 +126,7 @@ impl Markcenter {
             let _ = this.update(cx, |this, cx| {
                 this.listing = match entries {
                     Ok((entries, documents)) => {
-                        this.fill_tree(entries, cx);
+                        this.fill_tree(entries, show, cx);
                         this.navigation.set_documents(documents);
                         Listing::Listed
                     }
@@ -129,13 +138,26 @@ impl Markcenter {
         });
     }
 
-    /// Shows the `entries` with the open Document selected.
-    fn fill_tree(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
+    /// Shows the `entries`, with the same folders unfolded as before. Selects the item at the path
+    /// `show`, or else the folder that was selected, or else the open Document.
+    fn fill_tree(&mut self, entries: Vec<Entry>, show: Option<String>, cx: &mut Context<Self>) {
         let open = self.opened_document().map(SharedString::new);
         self.tree.update(cx, |tree, cx| {
-            tree.set_items(tree_items(&mut entries.into_iter().peekable(), ""), cx);
-            if let Some(open) = open {
-                select(tree, &open, cx);
+            // Where the user scrolled to stays, unless there is something to show.
+            let first = tree.entry(0).is_none();
+            let show = show.map(SharedString::from);
+            let selected = tree.selected_item().filter(|item| item.is_folder());
+            let selected = selected.map(|item| item.id.clone()).or(open);
+            let mut unfolded = HashSet::new();
+            for entry in (0..).map_while(|ix| tree.entry(ix)) {
+                add_unfolded(entry.item(), &mut unfolded);
+            }
+            let entries = &mut entries.into_iter().peekable();
+            tree.set_items(tree_items(entries, "", &unfolded), cx);
+            if let Some(show) = show.or_else(|| selected.clone().filter(|_| first)) {
+                select(tree, &show, cx);
+            } else if let Some(selected) = selected {
+                tree.set_selected_index(tree.index_of(&selected), cx);
             }
         });
     }
@@ -231,6 +253,7 @@ impl Markcenter {
                 this.settle(cx);
                 // Typed while it was read.
                 this.follow_changes(cx);
+                this.edit_new_document(cx);
             });
         });
         cx.notify();
@@ -304,20 +327,36 @@ pub fn notify(title: &'static str, error: impl ToString, window: &mut Window, cx
     window.push_notification(Notification::error(error.to_string()).title(title), cx);
 }
 
+/// Adds the paths of the unfolded folders in `item`, itself included.
+fn add_unfolded(item: &TreeItem, unfolded: &mut HashSet<SharedString>) {
+    if item.is_expanded() {
+        unfolded.insert(item.id.clone());
+    }
+    for child in &item.children {
+        add_unfolded(child, unfolded);
+    }
+}
+
 /// The items of the folder at `parent`, which ends in `/` unless it is the Vault itself. `entries`
 /// lists each folder right before what it holds.
-fn tree_items(entries: &mut Peekable<impl Iterator<Item = Entry>>, parent: &str) -> Vec<TreeItem> {
+fn tree_items(
+    entries: &mut Peekable<impl Iterator<Item = Entry>>,
+    parent: &str,
+    unfolded: &HashSet<SharedString>,
+) -> Vec<TreeItem> {
     let mut items = Vec::new();
     while let Some(entry) = entries.next_if(|entry| entry.path.starts_with(parent)) {
         let name = entry.path[parent.len()..].to_owned();
         let children = if entry.folder {
-            tree_items(entries, &format!("{}/", entry.path))
+            tree_items(entries, &format!("{}/", entry.path), unfolded)
         } else {
             Vec::new()
         };
+        let path = SharedString::from(entry.path);
         items.push(
-            TreeItem::new(entry.path, name)
+            TreeItem::new(path.clone(), name)
                 .folder(entry.folder)
+                .expanded(unfolded.contains(&path))
                 .children(children),
         );
     }

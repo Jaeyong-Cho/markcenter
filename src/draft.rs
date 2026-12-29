@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::vault::{temporary_beside, write_through};
+use crate::vault::{is_within, temporary_beside, write_through};
 
 /// The folder that holds them, each in a file of its own.
 #[derive(Clone, Debug)]
@@ -39,6 +39,29 @@ impl Drafts {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The Documents with a Draft in the item at `path` of the `vault`: that Document itself, or
+    /// those below that folder.
+    pub fn within(&self, vault: &str, path: &str) -> io::Result<Vec<String>> {
+        let files = match fs::read_dir(&self.folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            files => files?,
+        };
+        let mut documents = Vec::new();
+        for file in files {
+            // One that cannot be read stays where it is.
+            let draft = fs::read(file?.path()).ok();
+            let draft = draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok());
+            if let Some(draft) = draft
+                && draft.vault == vault
+                && is_within(&draft.document, path)
+            {
+                documents.push(draft.document);
+            }
+        }
+        documents.sort();
+        Ok(documents)
     }
 
     /// Keeps the `draft` in place of an earlier one of its Document.

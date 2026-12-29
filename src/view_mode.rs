@@ -379,11 +379,18 @@ impl Markcenter {
                 return;
             }
         } else {
+            self.focus_source(window, cx);
+        }
+        self.enter_mode(mode, cx);
+    }
+
+    /// Has the user write in the open Document.
+    pub fn focus_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.open_editor().cloned() {
             let app = cx.weak_entity();
             let editor = document.update(cx, |document, cx| document.editor(app, window, cx));
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
-        self.enter_mode(mode, cx);
     }
 
     fn enter_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -465,6 +472,16 @@ impl Markcenter {
         update.changes = changes;
         update.then_read = then_read;
         update.task = Some(task);
+    }
+
+    /// Goes on with the update of a content that was taken away for a while, which may have ended
+    /// without it.
+    pub fn resume_update(&mut self, cx: &mut Context<Self>) {
+        if let Content::Document { update, .. } = &mut self.content {
+            update.task = None;
+        }
+        self.settle(cx);
+        self.follow_changes(cx);
     }
 
     fn show_update(&mut self, made: ViewText, made_of: usize, cx: &mut Context<Self>) {

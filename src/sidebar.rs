@@ -16,8 +16,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markcenter::language::tr;
 
-use crate::Markcenter;
 use crate::open::Listing;
+use crate::{Markcenter, files};
 
 /// Width of one level of indent, which is also where its guide line runs.
 const INDENT: f32 = 16.;
@@ -37,12 +37,17 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
         ))),
         Listing::Listed => {
             let open = this.opened_document().map(SharedString::new);
-            Some(div().flex_1().min_h_0().px_1().child(tree(
-                &this.tree,
-                move |ix, entry, _, _, cx| {
-                    row(ix, entry, open.as_ref() == Some(&entry.item().id), cx)
-                },
-            )))
+            Some(
+                div().flex_1().min_h_0().px_1().child(
+                    tree(&this.tree, move |ix, entry, _, _, cx| {
+                        row(ix, entry, open.as_ref() == Some(&entry.item().id), cx)
+                    })
+                    .context_menu({
+                        let app = cx.entity();
+                        move |_, entry, menu, window, _| files::menu(menu, &app, entry, window)
+                    }),
+                ),
+            )
         }
     };
     v_flex()
@@ -50,7 +55,12 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
         .min_h_0()
         .pt_1()
         .gap_1()
-        .child(div().px_1().child(switcher(this, cx)))
+        .child(
+            h_flex()
+                .px_1()
+                .child(div().flex_1().min_w_0().child(switcher(this, cx)))
+                .children(matches!(this.listing, Listing::Listed).then(|| files::buttons(cx))),
+        )
         .children(this.list_problem.as_ref().map(|error| {
             let file = this.vault_list.file.display();
             problem(

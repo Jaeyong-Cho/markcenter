@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use markcenter::document::{Document, Unsaved};
-use markcenter::draft::Drafts;
-use markcenter::vault::{SaveError, Vault};
+use markcenter::document::{self, Document, Unsaved};
+use markcenter::draft::{Draft, Drafts};
+use markcenter::vault::{SaveError, Trash, Vault};
 use tempfile::TempDir;
 
 /// A Vault with one Document, and the folder for Drafts.
@@ -265,4 +265,74 @@ fn a_document_without_text_does_not_open() {
         folders.drafts(),
     );
     assert!(opened.unwrap().is_none());
+}
+
+#[test]
+fn deleting_a_document_drops_its_draft_but_only_once_it_is_in_the_trash() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    folders.write("theirs");
+    document.set_source("mine");
+    assert_changed(document.save());
+    let trash = tempfile::tempdir().unwrap();
+    let vault = |trash: PathBuf| {
+        Vault::local(folders.vault.path()).with_trash(Trash::Folder(trash.join("trash")))
+    };
+
+    // There is no such trash yet.
+    document::delete(&vault(trash.path().into()), "a.md", &folders.drafts()).unwrap_err();
+    assert!(folders.open().has_draft());
+
+    fs::create_dir(trash.path().join("trash")).unwrap();
+    document::delete(&vault(trash.path().into()), "a.md", &folders.drafts()).unwrap();
+    assert!(!folders.file().exists());
+
+    // A new one of the same name starts anew.
+    folders.write("");
+    assert_eq!(folders.open().source(), "");
+}
+
+#[test]
+fn a_document_that_is_still_open_does_not_come_back_once_deleted() {
+    let folders = Folders::new("a");
+    let trash = tempfile::tempdir().unwrap();
+    let vault = Vault::local(folders.vault.path()).with_trash(Trash::Folder(trash.path().into()));
+    let document = folders.open();
+    document.set_source("mine");
+    document.save().unwrap();
+
+    document::delete(&vault, "a.md", &folders.drafts()).unwrap();
+    document.set_source("typed later");
+
+    assert_changed(document.save());
+    assert!(!folders.file().exists());
+    let trashed = fs::read_to_string(trash.path().join("a.md")).unwrap();
+    assert_eq!(trashed, "mine");
+}
+
+#[test]
+fn the_drafts_within_a_folder_are_known() {
+    let folders = Folders::new("a");
+    let drafts = folders.drafts();
+    assert!(drafts.within("vault", "guide").unwrap().is_empty());
+    for (vault, document) in [
+        ("vault", "guide/b.md"),
+        ("vault", "guide/deep/a.md"),
+        ("vault", "guide.md"),
+        ("vault", "guide-2/a.md"),
+        ("other", "guide/c.md"),
+    ] {
+        let [vault, document, base, text] = [vault, document, "", "text"].map(String::from);
+        let draft = Draft {
+            vault,
+            document,
+            base,
+            text,
+        };
+        drafts.keep(&draft).unwrap();
+    }
+
+    let within = |path| drafts.within("vault", path).unwrap();
+    assert_eq!(within("guide"), ["guide/b.md", "guide/deep/a.md"]);
+    assert_eq!(within("guide.md"), ["guide.md"]);
 }
