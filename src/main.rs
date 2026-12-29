@@ -16,6 +16,7 @@ mod sidebar;
 mod theme;
 mod typing;
 mod update_button;
+mod view_mode;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,18 +35,22 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use markcenter::draft::Drafts;
 use markcenter::language::{Language, tr};
-use markcenter::layout::{Layout, WindowSize};
+use markcenter::layout::{Layout, Mode, WindowSize};
 use markcenter::vault_list::VaultList;
 
-use editor::{Mode, OpenDocument};
+use editor::OpenDocument;
 use find_bar::FindBar;
 use finder::FindBy;
 use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
 use panel::ResizeDrag;
 use update_button::Update;
+use view_mode::Scrolling;
 
-actions!(markcenter, [Quit, FindByName, FindByText, Save, SwitchMode]);
+actions!(
+    markcenter,
+    [Quit, FindByName, FindByText, Save, ReadOrEdit, ShowBoth]
+);
 
 /// The size of the window once it is no longer maximized.
 const WINDOW_SIZE: Size<Pixels> = size(px(1400.), px(720.));
@@ -61,7 +66,7 @@ struct Markcenter {
     tree: Entity<TreeState>,
     listing: Listing,
     content: Content,
-    mode: Mode,
+    scrolling: Scrolling,
     /// Documents that are no longer open, until their changes are safe.
     left: Vec<Entity<OpenDocument>>,
     /// To tell the user what happens in the background.
@@ -132,7 +137,7 @@ impl Markcenter {
             tree,
             listing: Listing::Loading,
             content: Content::Nothing,
-            mode: Mode::Read,
+            scrolling: Scrolling::default(),
             left: Vec::new(),
             window: window.window_handle(),
             navigation: Navigation::default(),
@@ -343,7 +348,7 @@ impl Render for Markcenter {
             )
             .child(div().flex_1())
             .children(self.save_status(cx))
-            .children(self.mode_button(cx))
+            .children(self.mode_buttons(cx))
             .children(self.update_button(cx))
             .child(
                 div().mr_2().occlude().child(
@@ -366,7 +371,7 @@ impl Render for Markcenter {
                         })),
                 ),
             );
-        let source = self.source(window, cx);
+        let shown = self.shown(window, cx);
         h_flex()
             .size_full()
             .items_stretch()
@@ -398,7 +403,7 @@ impl Render for Markcenter {
                     .children(self.update_problem(cx))
                     .children(self.save_problem(cx))
                     .children(self.find_bar(cx))
-                    .child(source.unwrap_or_else(|| self.content(cx))),
+                    .child(shown),
             )
             .children(panel::right(self.layout.right, cx))
     }
@@ -411,18 +416,33 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             theme::init(cx);
-            let [quit, find_by_name, find_by_text, save, switch_mode] = if cfg!(target_os = "macos")
-            {
-                ["cmd-q", "cmd-p", "cmd-shift-f", "cmd-s", "cmd-e"]
+            let keys = if cfg!(target_os = "macos") {
+                [
+                    "cmd-q",
+                    "cmd-p",
+                    "cmd-shift-f",
+                    "cmd-s",
+                    "cmd-e",
+                    "cmd-shift-e",
+                ]
             } else {
-                ["ctrl-q", "ctrl-p", "ctrl-shift-f", "ctrl-s", "ctrl-e"]
+                [
+                    "ctrl-q",
+                    "ctrl-p",
+                    "ctrl-shift-f",
+                    "ctrl-s",
+                    "ctrl-e",
+                    "ctrl-shift-e",
+                ]
             };
+            let [quit, find_by_name, find_by_text, save, read_or_edit, both] = keys;
             cx.bind_keys([
                 KeyBinding::new(quit, Quit, None),
                 KeyBinding::new(find_by_name, FindByName, None),
                 KeyBinding::new(find_by_text, FindByText, None),
                 KeyBinding::new(save, Save, None),
-                KeyBinding::new(switch_mode, SwitchMode, None),
+                KeyBinding::new(read_or_edit, ReadOrEdit, None),
+                KeyBinding::new(both, ShowBoth, None),
             ]);
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             let layout = layout_file()
@@ -447,8 +467,23 @@ fn main() {
                 on_key::<Save>(&app, window, cx, |app, _, cx| {
                     app.update(cx, |app, cx| app.save(cx));
                 });
-                on_key::<SwitchMode>(&app, window, cx, |app, window, cx| {
-                    app.update(cx, |app, cx| app.switch_mode(window, cx));
+                on_key::<ReadOrEdit>(&app, window, cx, |app, window, cx| {
+                    app.update(cx, |app, cx| {
+                        let mode = match app.layout.mode {
+                            Mode::Read => Mode::Edit,
+                            Mode::Edit | Mode::Both => Mode::Read,
+                        };
+                        app.set_mode(mode, window, cx);
+                    });
+                });
+                on_key::<ShowBoth>(&app, window, cx, |app, window, cx| {
+                    app.update(cx, |app, cx| {
+                        let mode = match app.layout.mode {
+                            Mode::Read | Mode::Edit => Mode::Both,
+                            Mode::Both => Mode::Edit,
+                        };
+                        app.set_mode(mode, window, cx);
+                    });
                 });
                 on_key::<Quit>(&app, window, cx, |app, window, cx| {
                     app.update(cx, |app, cx| app.save_and_quit(|cx| cx.quit(), window, cx));

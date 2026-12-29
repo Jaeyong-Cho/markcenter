@@ -13,9 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use markcenter::language::tr;
+use markcenter::layout::Mode;
 use markcenter::search::Query;
 
-use crate::editor::Mode;
 use crate::open::Content;
 use crate::{Markcenter, on_key};
 
@@ -52,7 +52,8 @@ impl Markcenter {
         if window.has_active_dialog(cx) {
             return;
         }
-        if self.mode == Mode::Edit {
+        // Wherever the source shows, that is what is searched: there the user can also replace.
+        if self.layout.mode != Mode::Read {
             if let Some(editor) = document.read(cx).open_editor().cloned() {
                 editor.update(cx, |editor, cx| editor.open_search(false, cx));
             }
@@ -157,6 +158,9 @@ impl Markcenter {
         let Some(bar) = &self.find_bar else {
             return Vec::new();
         };
+        if self.layout.mode != Mode::Read {
+            return Vec::new();
+        }
         let color = cx.theme().yellow;
         let found = bar.found.iter().enumerate();
         found
@@ -170,7 +174,7 @@ impl Markcenter {
     /// The bar, once the user looks for something in the rendered view.
     pub fn find_bar(&self, cx: &Context<Self>) -> Option<Div> {
         let bar = self.find_bar.as_ref()?;
-        if self.mode != Mode::Read || !matches!(self.content, Content::Document { .. }) {
+        if self.layout.mode != Mode::Read || !matches!(self.content, Content::Document { .. }) {
             return None;
         }
         let none = bar.found.is_empty();
