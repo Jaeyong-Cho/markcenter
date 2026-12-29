@@ -37,10 +37,13 @@ pub fn content(this: &Markcenter, cx: &Context<Markcenter>) -> Div {
         ))),
         Listing::Listed => {
             let open = this.opened_document().map(SharedString::new);
+            let app = cx.entity();
             Some(
                 div().flex_1().min_h_0().px_1().child(
                     tree(&this.tree, move |ix, entry, _, _, cx| {
-                        row(ix, entry, open.as_ref() == Some(&entry.item().id), cx)
+                        let path = &entry.item().id;
+                        let draft = !entry.is_folder() && app.read(cx).is_marked(path);
+                        row(ix, entry, open.as_ref() == Some(path), draft, cx)
                     })
                     .context_menu({
                         let app = cx.entity();
@@ -172,8 +175,8 @@ fn vault_name(folder: &Path) -> SharedString {
 }
 
 /// One line of the tree: guides for each level of depth, a chevron when it is a folder, an icon
-/// and the name.
-fn row(ix: usize, entry: &TreeEntry, open: bool, cx: &App) -> ListItem {
+/// the name, and a dot when it has a Draft.
+fn row(ix: usize, entry: &TreeEntry, open: bool, draft: bool, cx: &App) -> ListItem {
     let theme = cx.theme();
     let guides = (0..entry.depth()).map(|level| {
         div()
@@ -213,6 +216,10 @@ fn row(ix: usize, entry: &TreeEntry, open: bool, cx: &App) -> ListItem {
                     .min_w_0()
                     .truncate()
                     .child(entry.item().label.clone()),
-            ),
+            )
+            .when(draft, |row| {
+                let dot = div().size(px(6.)).flex_none().rounded_full();
+                row.child(dot.bg(theme.foreground))
+            }),
     )
 }
