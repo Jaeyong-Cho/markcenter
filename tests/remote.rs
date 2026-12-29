@@ -5,7 +5,7 @@ mod ssh;
 
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
@@ -14,41 +14,12 @@ use std::time::{Duration, Instant};
 use markcenter::backlink::Index;
 use markcenter::link::Documents;
 use markcenter::remote::{Problem, ProblemKind, forget_others};
-use markcenter::vault::{CreateError, SaveError, Vault};
+use markcenter::vault::{CreateError, Vault};
 use markcenter::watch::{Changes, watch};
-use ssh::{Server, script};
+use ssh::{Server, machines, script};
 
 /// Longer than anything takes, also on a busy computer.
 const PATIENCE: Duration = Duration::from_secs(20);
-
-/// Every kind of Machine that this computer can play: what to run before `ssh` goes on. Each has
-/// a folder of its own for programs, `bin`.
-fn machines(server: &Server) -> Vec<(&'static str, String)> {
-    let bin = server.path("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let mut machines = vec![("as it is", String::new())];
-    if Path::new("/bin/dash").exists() {
-        symlink("/bin/dash", bin.join("sh")).unwrap();
-        let path = format!("PATH='{}':\"$PATH\"", bin.display());
-        machines.push(("dash", path));
-        // On a Mac this has the commands of BSD, whatever else is installed.
-        let path = format!("PATH='{}':/usr/bin:/bin", bin.display());
-        machines.push(("dash with the commands of the system", path));
-    }
-    for (name, missing) in [("no git", "git"), ("no stat and no git", "stat git")] {
-        let bin = server.path(&name.replace(' ', "-"));
-        fs::create_dir_all(&bin).unwrap();
-        for program in ["sh", "find", "cat", "ls", "stat", "git"] {
-            let found = ["/usr/bin", "/bin"].map(|folder| Path::new(folder).join(program));
-            let found = found.iter().find(|program| program.exists());
-            if let Some(found) = found.filter(|_| !missing.contains(program)) {
-                symlink(found, bin.join(program)).unwrap();
-            }
-        }
-        machines.push((name, format!("PATH='{}'", bin.display())));
-    }
-    machines
-}
 
 /// The paths of the entries. Those of folders end in `/`.
 fn listed(vault: &Vault) -> Vec<String> {
@@ -285,6 +256,9 @@ fn only_what_changed_is_fetched_and_over_one_connection() {
     let (_watch, reports) = self::reports(server.vault("~/notes"));
     let first = reports.recv_timeout(PATIENCE).unwrap().unwrap();
     assert_eq!(first.files.len(), 5);
+    // Reached for the first time, which is news even when nothing changed.
+    let reached = reports.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!((reached.entries, reached.files), (None, Vec::new()));
     server.write("notes/a.md", "changed");
     let changes = reports.recv_timeout(PATIENCE).unwrap().unwrap();
     assert_eq!(changes.files, ["a.md"]);
@@ -678,16 +652,12 @@ fn copies_of_what_is_gone_are_deleted() {
 }
 
 #[test]
-fn a_vault_on_another_machine_refuses_changes() {
+fn nothing_is_created_or_deleted_on_another_machine_yet() {
     let server = Server::new("");
     server.write("notes/a.md", "a");
     let vault = server.vault("~/notes");
 
     let refused = |error: io::Error| assert_eq!(error.kind(), ErrorKind::Unsupported);
-    let Err(SaveError::Failed(error)) = vault.save("a.md", "a", "b") else {
-        panic!()
-    };
-    refused(error);
     let Err(CreateError::Failed(error)) = vault.create_document("b.md") else {
         panic!()
     };

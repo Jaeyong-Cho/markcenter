@@ -72,11 +72,11 @@ pub fn menu(
     window: &Window,
     cx: &App,
 ) -> PopupMenu {
-    if app.read(cx).is_read_only() {
+    if app.read(cx).is_elsewhere() {
         return menu.item(
             PopupMenuItem::new(tr(
-                "This vault can only be read for now",
-                "이 Vault는 아직 읽기만 할 수 있습니다",
+                "On another machine, items cannot be changed yet",
+                "다른 컴퓨터의 항목은 아직 바꿀 수 없습니다",
             ))
             .disabled(true),
         );
@@ -222,7 +222,7 @@ impl Markcenter {
 
     /// Offers to create the Document at `path`, where a Link leads.
     pub fn offer_document(&self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_read_only() {
+        if self.is_elsewhere() {
             let nothing = tr(
                 format!("This link leads to no document yet: “{path}”"),
                 format!("이 링크가 가리키는 문서가 아직 없습니다: “{path}”"),
@@ -319,7 +319,7 @@ impl Markcenter {
             // Fails only once the window is gone.
             let _ = window.update(cx, |_, window, cx| {
                 app.update(cx, |app, cx| {
-                    if app.mode() == Mode::Read {
+                    if app.mode(cx) == Mode::Read {
                         app.set_mode(Mode::Edit, window, cx);
                     } else {
                         app.focus_source(window, cx);

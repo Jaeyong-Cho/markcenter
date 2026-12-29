@@ -1,23 +1,73 @@
 //! What becomes of the changes to an open Document, in real folders.
 
+#[cfg(unix)]
+mod ssh;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use markcenter::document::{self, Document, Theirs, Unsaved, Why};
-use markcenter::draft::{Draft, Drafts};
+use markcenter::draft::{Draft, Drafts, Pending};
 use markcenter::vault::{Trash, Vault};
 use tempfile::TempDir;
 
+/// Opens the Vault in a folder.
+type Open = fn(&Path) -> Vault;
+
+/// Runs each test on this computer, and on another Machine.
+macro_rules! on_each_machine {
+    ($($name:ident,)*) => {
+        mod local {
+            $(#[test] fn $name() { super::$name(super::local_vault); })*
+        }
+        #[cfg(unix)]
+        mod remote {
+            $(#[test] fn $name() { super::$name(super::ssh::open); })*
+        }
+    };
+}
+
+on_each_machine! {
+    every_save_goes_on_from_the_one_before,
+    a_document_without_changes_is_not_written,
+    a_draft_that_cannot_be_saved_is_there_after_a_restart,
+    a_draft_is_there_though_its_document_is_not,
+    a_draft_that_was_undone_is_not_kept,
+    a_draft_that_the_file_already_holds_is_none,
+    a_conflict_tells_what_the_file_holds,
+    keeping_a_draft_leaves_the_file_as_it_is,
+    a_draft_that_cannot_be_kept_can_still_be_saved,
+    the_same_change_on_both_sides_is_no_conflict,
+    keeping_mine_has_the_next_save_replace_what_the_file_holds,
+    keeping_mine_spares_a_change_that_the_user_has_not_seen,
+    keeping_mine_brings_a_deleted_document_back_with_its_folder,
+    keeping_mine_spares_a_document_that_came_back,
+    keeping_mine_does_not_replace_what_is_no_text,
+    a_discarded_draft_is_not_kept_again,
+    a_draft_that_can_neither_be_saved_nor_kept_says_so,
+    saves_at_the_same_time_end_with_the_last_text,
+}
+
+fn local_vault(folder: &Path) -> Vault {
+    Vault::local(folder)
+}
+
 /// A Vault with one Document, and the folder for Drafts.
 struct Folders {
+    open: Open,
     vault: TempDir,
     drafts: TempDir,
 }
 
 impl Folders {
     fn new(text: &str) -> Self {
+        Self::on(local_vault, text)
+    }
+
+    fn on(open: Open, text: &str) -> Self {
         let folders = Self {
+            open,
             vault: tempfile::tempdir().unwrap(),
             drafts: tempfile::tempdir().unwrap(),
         };
@@ -44,12 +94,12 @@ impl Folders {
 
     /// Opens the Document, as after a start of the app.
     fn open(&self) -> Document {
-        open(self.vault.path(), self.drafts())
+        open((self.open)(self.vault.path()), self.drafts())
     }
 }
 
-fn open(vault: &Path, drafts: Drafts) -> Document {
-    Document::open(Vault::local(vault), "a.md".into(), drafts)
+fn open(vault: Vault, drafts: Drafts) -> Document {
+    Document::open(vault, "a.md".into(), drafts)
         .unwrap()
         .unwrap()
 }
@@ -73,13 +123,12 @@ fn assert_changed(saved: Result<(), Unsaved>) {
 fn conflict(document: &Document) -> Theirs {
     match document.save().unwrap_err().why {
         Why::Conflict(theirs) => theirs,
-        Why::Failed(error) => panic!("{error}"),
+        why => panic!("{why:?}"),
     }
 }
 
-#[test]
-fn every_save_goes_on_from_the_one_before() {
-    let folders = Folders::new("one");
+fn every_save_goes_on_from_the_one_before(open: Open) {
+    let folders = Folders::on(open, "one");
     let document = folders.open();
 
     document.set_source("two");
@@ -148,9 +197,8 @@ fn line_breaks_outlast_a_save_without_any() {
     assert_eq!(folders.read(), "x\r\ny");
 }
 
-#[test]
-fn a_document_without_changes_is_not_written() {
-    let folders = Folders::new("a\r\n");
+fn a_document_without_changes_is_not_written(open: Open) {
+    let folders = Folders::on(open, "a\r\n");
     let document = folders.open();
     folders.write("theirs");
 
@@ -160,9 +208,8 @@ fn a_document_without_changes_is_not_written() {
     assert_eq!(folders.read(), "theirs");
 }
 
-#[test]
-fn a_draft_that_cannot_be_saved_is_there_after_a_restart() {
-    let folders = Folders::new("a\r\n");
+fn a_draft_that_cannot_be_saved_is_there_after_a_restart(open: Open) {
+    let folders = Folders::on(open, "a\r\n");
     let document = folders.open();
     folders.write("theirs");
     document.set_source("mine\n");
@@ -183,9 +230,8 @@ fn a_draft_that_cannot_be_saved_is_there_after_a_restart() {
     assert!(!folders.open().has_draft());
 }
 
-#[test]
-fn a_draft_is_there_though_its_document_is_not() {
-    let folders = Folders::new("a");
+fn a_draft_is_there_though_its_document_is_not(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     fs::remove_file(folders.file()).unwrap();
     document.set_source("mine");
@@ -198,9 +244,8 @@ fn a_draft_is_there_though_its_document_is_not() {
     assert!(!folders.file().exists());
 }
 
-#[test]
-fn a_draft_that_was_undone_is_not_kept() {
-    let folders = Folders::new("a");
+fn a_draft_that_was_undone_is_not_kept(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     folders.write("theirs");
     document.set_source("mine");
@@ -214,9 +259,8 @@ fn a_draft_that_was_undone_is_not_kept() {
 }
 
 /// As when the app stopped between the save and the removal of the Draft.
-#[test]
-fn a_draft_that_the_file_already_holds_is_none() {
-    let folders = Folders::new("a");
+fn a_draft_that_the_file_already_holds_is_none(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     folders.write("theirs");
     document.set_source("mine");
@@ -230,9 +274,8 @@ fn a_draft_that_the_file_already_holds_is_none() {
     assert_eq!(folders.open().source(), "newer");
 }
 
-#[test]
-fn a_conflict_tells_what_the_file_holds() {
-    let folders = Folders::new("a");
+fn a_conflict_tells_what_the_file_holds(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     document.set_source("mine");
 
@@ -265,9 +308,8 @@ fn a_save_by_the_app_is_no_change_outside() {
     assert!(document.is_changed_outside());
 }
 
-#[test]
-fn keeping_a_draft_leaves_the_file_as_it_is() {
-    let folders = Folders::new("a\r\n");
+fn keeping_a_draft_leaves_the_file_as_it_is(open: Open) {
+    let folders = Folders::on(open, "a\r\n");
     let document = folders.open();
 
     document.set_source("mine\n");
@@ -302,9 +344,8 @@ fn a_draft_is_kept_during_a_conflict_too() {
     );
 }
 
-#[test]
-fn a_draft_that_cannot_be_kept_can_still_be_saved() {
-    let folders = Folders::new("a");
+fn a_draft_that_cannot_be_kept_can_still_be_saved(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     // Where the folder for Drafts would be.
     fs::write(folders.drafts.path().join("drafts"), "").unwrap();
@@ -347,9 +388,8 @@ fn a_document_without_a_draft_has_no_conflict() {
     assert_eq!(document.find_conflict().unwrap(), None);
 }
 
-#[test]
-fn the_same_change_on_both_sides_is_no_conflict() {
-    let folders = Folders::new("a");
+fn the_same_change_on_both_sides_is_no_conflict(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     document.set_source("same");
     folders.write("same");
@@ -361,9 +401,8 @@ fn the_same_change_on_both_sides_is_no_conflict() {
     assert_eq!(folders.read(), "next");
 }
 
-#[test]
-fn keeping_mine_has_the_next_save_replace_what_the_file_holds() {
-    let folders = Folders::new("a");
+fn keeping_mine_has_the_next_save_replace_what_the_file_holds(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     document.set_source("mine");
     folders.write("theirs");
@@ -387,9 +426,8 @@ fn keeping_mine_has_the_next_save_replace_what_the_file_holds() {
     assert_eq!(folders.read(), "mine, later");
 }
 
-#[test]
-fn keeping_mine_spares_a_change_that_the_user_has_not_seen() {
-    let folders = Folders::new("a");
+fn keeping_mine_spares_a_change_that_the_user_has_not_seen(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     document.set_source("mine");
     folders.write("theirs");
@@ -403,8 +441,7 @@ fn keeping_mine_spares_a_change_that_the_user_has_not_seen() {
     assert_eq!(folders.open().source(), "mine");
 }
 
-#[test]
-fn keeping_mine_brings_a_deleted_document_back_with_its_folder() {
+fn keeping_mine_brings_a_deleted_document_back_with_its_folder(open: Open) {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("deep/er");
     let file = folder.join("a.md");
@@ -412,7 +449,7 @@ fn keeping_mine_brings_a_deleted_document_back_with_its_folder() {
     fs::write(&file, "a").unwrap();
     let drafts = tempfile::tempdir().unwrap();
     let drafts = Drafts::new(drafts.path());
-    let vault = Vault::local(dir.path());
+    let vault = open(dir.path());
     let document = Document::open(vault, "deep/er/a.md".into(), drafts);
     let document = document.unwrap().unwrap();
     document.set_source("mine");
@@ -427,9 +464,8 @@ fn keeping_mine_brings_a_deleted_document_back_with_its_folder() {
     assert_eq!(fs::read_to_string(file).unwrap(), "mine");
 }
 
-#[test]
-fn keeping_mine_spares_a_document_that_came_back() {
-    let folders = Folders::new("a");
+fn keeping_mine_spares_a_document_that_came_back(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     document.set_source("mine");
     fs::remove_file(folders.file()).unwrap();
@@ -443,9 +479,8 @@ fn keeping_mine_spares_a_document_that_came_back() {
 }
 
 /// The app could not tell whether it is still what the user saw.
-#[test]
-fn keeping_mine_does_not_replace_what_is_no_text() {
-    let folders = Folders::new("a");
+fn keeping_mine_does_not_replace_what_is_no_text(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     document.set_source("mine");
     fs::write(folders.file(), b"caf\xe9").unwrap();
@@ -479,9 +514,8 @@ fn reading_theirs_leaves_the_draft_until_it_is_discarded() {
 }
 
 /// As when the app keeps it while the user discards it.
-#[test]
-fn a_discarded_draft_is_not_kept_again() {
-    let folders = Folders::new("a");
+fn a_discarded_draft_is_not_kept_again(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     document.set_source("mine");
     document.keep().unwrap();
@@ -531,12 +565,11 @@ fn drafts_of_different_vaults_are_kept_apart() {
     document.set_source("mine");
     assert_changed(document.save());
 
-    assert!(!open(other.vault.path(), folders.drafts()).has_draft());
+    assert!(!open(local_vault(other.vault.path()), folders.drafts()).has_draft());
 }
 
-#[test]
-fn a_draft_that_can_neither_be_saved_nor_kept_says_so() {
-    let folders = Folders::new("a");
+fn a_draft_that_can_neither_be_saved_nor_kept_says_so(open: Open) {
+    let folders = Folders::on(open, "a");
     let document = folders.open();
     // Where the folder for Drafts would be.
     fs::write(folders.drafts.path().join("drafts"), "").unwrap();
@@ -551,9 +584,8 @@ fn a_draft_that_can_neither_be_saved_nor_kept_says_so() {
 }
 
 /// As when the user presses the key again before the last save ended.
-#[test]
-fn saves_at_the_same_time_end_with_the_last_text() {
-    let folders = Folders::new("0");
+fn saves_at_the_same_time_end_with_the_last_text(open: Open) {
+    let folders = Folders::on(open, "0");
     let document = folders.open();
     thread::scope(|scope| {
         for ix in 1..=50 {
@@ -638,6 +670,7 @@ fn the_drafts_within_a_folder_are_known() {
             document,
             base,
             text,
+            pending: Pending::default(),
         };
         drafts.keep(&draft).unwrap();
     }

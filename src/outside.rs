@@ -40,6 +40,8 @@ pub struct Outside {
     pub problem: Option<io::Error>,
     /// Looks for a Document that is not listed. Replacing it stops it.
     pub looking: Option<Task<()>>,
+    /// Opens the Documents with a save that waited. Replacing it stops it.
+    pub opening: Option<Task<()>>,
     comparison: Option<Comparison>,
     /// The paths of the Documents that have a Draft. `None` until the Vault is listed.
     drafts: Option<HashSet<String>>,
@@ -140,7 +142,7 @@ impl Markcenter {
         let changes = match report {
             Ok(changes) => changes,
             // The copies are still there.
-            Err(error) if self.outside.listed && self.is_read_only() => {
+            Err(error) if self.outside.listed && self.is_elsewhere() => {
                 self.outside.problem = Some(error);
                 return;
             }
@@ -155,6 +157,7 @@ impl Markcenter {
         if mended {
             self.connected_again(cx);
         }
+        self.save_waiting(cx);
         if let Some(entries) = changes.entries {
             self.outside.listed = true;
             // After a move by the app all is listed anew.

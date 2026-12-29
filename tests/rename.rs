@@ -3,7 +3,7 @@
 use std::fs;
 
 use markcenter::document::{Document, Theirs};
-use markcenter::draft::{Draft, Drafts};
+use markcenter::draft::{Draft, Drafts, Pending};
 use markcenter::rename::{Journal, NotRepaired, Plan, Why};
 use markcenter::vault::{CreateError, Vault};
 use tempfile::TempDir;
@@ -54,6 +54,7 @@ impl Folders {
             document: document.into(),
             base: base.into(),
             text: text.into(),
+            pending: Pending::default(),
         };
         self.drafts().keep(&draft).unwrap();
     }
@@ -132,6 +133,31 @@ fn a_draft_moves_with_its_document_and_stays_out_of_the_file() {
         folders.read("note.md"),
         "[a](guide/a.md) typed [b](guide/a.md)"
     );
+}
+
+/// As on another Machine that cannot be reached.
+#[test]
+fn a_save_that_waits_moves_with_its_document() {
+    let folders = Folders::new(&[("guide/note.md", "[a](a.md)"), ("guide/a.md", "")]);
+    folders.keep_draft("guide/note.md", "[a](a.md)", "later");
+    let id = folders.vault().id();
+    let mut draft = folders
+        .drafts()
+        .load(&id, "guide/note.md")
+        .unwrap()
+        .unwrap();
+    draft.pending.asked = Some("[a](a.md) asked".into());
+    folders.drafts().keep(&draft).unwrap();
+
+    let mut plan = folders.plan("guide/note.md", "note.md");
+    assert!(folders.carry_out(&mut plan).unwrap().is_empty());
+
+    assert_eq!(folders.drafts().waiting(&id).unwrap(), ["note.md"]);
+    let document = folders.open("note.md");
+    document.save_asked().unwrap();
+    assert_eq!(folders.read("note.md"), "[a](guide/a.md) asked");
+    assert_eq!(document.text(), "later");
+    assert!(document.has_draft() && document.waiting().is_none());
 }
 
 #[test]

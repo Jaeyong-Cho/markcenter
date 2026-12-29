@@ -2,7 +2,7 @@
 # macOS or BSD. `vault` is set before.
 LC_ALL=C
 export LC_ALL
-unset CDPATH
+unset CDPATH QUOTING_STYLE
 
 # Goes to the folder of the Vault.
 enter() {
@@ -78,6 +78,97 @@ excludes() {
         fi
         each "$git/info/exclude"
     done
+}
+
+# Sets `file` to where the symlinks at $1 lead, so that they stay.
+follow() {
+    file=$1
+    steps=0
+    while [ -h "$file" ]; do
+        steps=$((steps + 1))
+        [ "$steps" -le 40 ] || return 1
+        # The dot keeps a line break at the end of the name. Not every POSIX system has `readlink`,
+        # and `ls` may print a `?` for a line break.
+        if to=$(readlink -n "$file" && echo .); then
+            to=${to%?}
+        else
+            to=$(ls -ld "$file" && echo .) || return 1
+            to=${to#*"$file -> "}
+            to=${to%??}
+        fi
+        case $to in /*) file=$to ;; *) file=${file%/*}/$to ;; esac
+    done
+    # As `each` takes it.
+    case $file in /*) ;; *) file=$PWD/$file ;; esac
+}
+
+# Names what a save writes beside the file: its `new` text, and the `old` one that it expects.
+beside() {
+    new=${file%/*}/$1.tmp
+    old=${file%/*}/$1-old.tmp
+}
+
+# Starts to replace the file $1. `new` is a copy, for the permissions.
+begin() {
+    [ -e "$1" ] || return 49
+    follow "$1" && [ -f "$file" ] || return 48
+    # To replace a file takes no right to write to it.
+    [ -w "$file" ] || return 48
+    beside "$2"
+    # The file may be nobody else's to read.
+    cp -p "$file" "$new" && (umask 077 && : >"$old") || return 48
+}
+
+# Starts to create the file $1, with the folders on the way.
+begin_new() {
+    [ -e "$1" ] || [ -h "$1" ] && return 49
+    mkdir -p "${1%/*}" || return 48
+    file=$PWD/$1
+    beside "$2"
+}
+
+# Whether the file $1 has the length $2, which also tells of a full disk.
+whole() {
+    [ "$(($(wc -c <"$1")))" -eq "$2" ]
+}
+
+# Has `new` reach the disk where `dd` can do that, and prints its stamp, which it keeps when it is
+# renamed.
+settle() {
+    dd if=/dev/null of="$new" conv=notrunc,fsync
+    whole "$new" "$1" && each "$new" || return 48
+}
+
+# Puts `new`, of the length $1, in place of the file, if that is still like `old`, of the length $2.
+commit() {
+    settle "$1" && whole "$old" "$2" || return 48
+    # Nothing may come between these two: what another program saves there is lost.
+    cmp -s "$old" "$file" && mv -f "$new" "$file" && return
+    [ -e "$file" ] || return 49
+    cmp -s "$old" "$file"
+    [ $? -eq 1 ] && return 49
+    return 48
+}
+
+# Gives `new`, of the length $1, the name of the file, if nothing has it.
+commit_new() {
+    settle "$1" || return 48
+    # Unlike `mv`, it never replaces anything. Not every disk has links.
+    ln "$new" "$file" && return
+    [ -e "$file" ] || [ -h "$file" ] && return 49
+    mv -f "$new" "$file" || return 48
+}
+
+# Removes what a save leaves, and returns its status $1.
+end() {
+    rm -f "$new" "$old"
+    return "$1"
+}
+
+# Removes what the save $2 of the file $1 left when it was cut off.
+clean() {
+    follow "$1" && beside "$2" && rm -f "$new" "$old"
+    return 0
 }
 
 # Prints the path of the user's own ignore rules.

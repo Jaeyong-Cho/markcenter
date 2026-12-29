@@ -21,6 +21,7 @@ mod theme;
 mod typing;
 mod update_button;
 mod view_mode;
+mod waiting;
 
 use std::io;
 use std::path::PathBuf;
@@ -197,7 +198,7 @@ impl Markcenter {
         let message = match &self.content {
             Content::Document { text, path, .. } => {
                 let place = (self.opened_vault().cloned(), path.clone());
-                let read_only = self.is_read_only();
+                let can_edit = self.can_edit(cx);
                 let app = cx.weak_entity();
                 let tasks = app.clone();
                 return div().flex_1().min_h_0().child(
@@ -215,7 +216,7 @@ impl Markcenter {
                                 let _ = app.update(cx, |app, cx| app.follow_link(url, window, cx));
                             }
                         })
-                        .when(!read_only, |view| {
+                        .when(can_edit, |view| {
                             view.on_task_toggle(move |task, window, cx| {
                                 // Fails only once the window is gone.
                                 let _ =
@@ -532,7 +533,7 @@ fn main() {
                 });
                 on_key::<ReadOrEdit>(&app, window, cx, |app, window, cx| {
                     app.update(cx, |app, cx| {
-                        let mode = match app.mode() {
+                        let mode = match app.mode(cx) {
                             Mode::Read => Mode::Edit,
                             Mode::Edit | Mode::Both => Mode::Read,
                         };
@@ -541,7 +542,7 @@ fn main() {
                 });
                 on_key::<ShowBoth>(&app, window, cx, |app, window, cx| {
                     app.update(cx, |app, cx| {
-                        let mode = match app.mode() {
+                        let mode = match app.mode(cx) {
                             Mode::Read | Mode::Edit => Mode::Both,
                             Mode::Both => Mode::Edit,
                         };

@@ -346,7 +346,7 @@ impl Markcenter {
     /// Which part of the open Document the user sees.
     pub fn spot(&self, cx: &App) -> Option<Spot> {
         let panes = self.panes(cx)?;
-        let leader = self.scrolling.leader(self.mode());
+        let leader = self.scrolling.leader(self.mode(cx));
         // Calculated anew, it would drift with each change of the mode.
         let held = self.scrolling.held.as_ref().filter(|held| {
             held.settled_at.is_none_or(|settled_at| {
@@ -365,16 +365,16 @@ impl Markcenter {
     }
 
     /// How the open Document is shown. One that cannot be changed is only rendered.
-    pub fn mode(&self) -> Mode {
-        if self.is_read_only() {
-            Mode::Read
-        } else {
+    pub fn mode(&self, cx: &App) -> Mode {
+        if self.can_edit(cx) {
             self.layout.mode
+        } else {
+            Mode::Read
         }
     }
 
     pub fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) || mode == self.mode() || self.is_read_only() {
+        if window.has_active_dialog(cx) || mode == self.mode(cx) || !self.can_edit(cx) {
             return;
         }
         let Content::Document {
@@ -442,7 +442,7 @@ impl Markcenter {
         } else {
             *changes
         };
-        if self.mode() == Mode::Edit {
+        if self.mode(cx) == Mode::Edit {
             self.follow_headings(cx);
             return;
         }
@@ -455,7 +455,7 @@ impl Markcenter {
             PAUSE
         };
         let then_read = update.then_read;
-        if self.mode() == Mode::Both {
+        if self.mode(cx) == Mode::Both {
             self.scrolling.let_go();
             self.scrolling.rendered_leads = false;
         }
@@ -576,7 +576,7 @@ impl Markcenter {
     /// Scrolls the panes, right before they are drawn: the leading one to where it is asked to be,
     /// and the other one to the same place.
     fn line_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = self.mode();
+        let mode = self.mode(cx);
         let mut scrolling = std::mem::take(&mut self.scrolling);
         if let Some(panes) = self.panes(cx)
             && scroll_panes(&mut scrolling, &panes, mode, cx)
@@ -615,7 +615,7 @@ impl Markcenter {
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let source = self.source(window, cx);
         self.line_up(window, cx);
-        let both = source.is_some() && self.mode() == Mode::Both;
+        let both = source.is_some() && self.mode(cx) == Mode::Both;
         let rendered = (source.is_none() || both).then(|| self.content(cx));
         h_flex()
             .flex_1()
@@ -636,7 +636,7 @@ impl Markcenter {
     }
 
     pub fn mode_buttons(&self, cx: &Context<Self>) -> Option<Div> {
-        self.open_editor().filter(|_| !self.is_read_only())?;
+        self.open_editor().filter(|_| self.can_edit(cx))?;
         let (key, both_key) = if cfg!(target_os = "macos") {
             ("⌘E", "⇧⌘E")
         } else {
@@ -647,7 +647,7 @@ impl Markcenter {
                 .ghost()
                 .small()
                 .icon(icon)
-                .selected(self.mode() == mode)
+                .selected(self.mode(cx) == mode)
                 .tooltip(format!("{tooltip} ({key})"))
                 .on_click(cx.listener(move |this, _, window, cx| this.set_mode(mode, window, cx)))
         };

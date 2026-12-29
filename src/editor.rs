@@ -5,6 +5,7 @@ use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use gpui_kit::component::{
@@ -21,6 +22,7 @@ use markcenter::document::{Document, Theirs, Unsaved, Why};
 use markcenter::highlight;
 use markcenter::language::tr;
 use markcenter::layout::Mode;
+use markcenter::vault::Vault;
 
 use crate::Markcenter;
 use crate::editor_link::suggest_links;
@@ -30,6 +32,9 @@ use crate::typing;
 
 /// How long after a change the Draft is kept on this computer. A crash loses no more than that.
 const PAUSE: Duration = Duration::from_secs(1);
+/// How long the app waits for another Machine to save before it quits. Else the save waits for the
+/// next start.
+const LAST_SAVE: Duration = Duration::from_secs(2);
 
 /// A Document that is open, or that was left and whose Draft is not kept yet.
 pub struct OpenDocument {
@@ -48,6 +53,10 @@ pub struct OpenDocument {
     touched: bool,
     /// Why the last save failed, or a Conflict found since. It stays until it is settled.
     problem: Option<Why>,
+    /// The `changes` of the save that waits for a connection, if there is one.
+    waiting: Option<usize>,
+    /// Whether that is because the connection was just lost.
+    lost: bool,
     /// Why the Draft is only in memory.
     not_kept: Option<io::Error>,
     /// Whether the user has yet to be told of a failure, should the Document be left.
@@ -65,12 +74,16 @@ pub struct OpenDocument {
     keeping: Option<Task<()>>,
     /// Replacing it only drops the result: a save that began ends, and the next one waits for it.
     saving: Option<Task<()>>,
+    /// Tells when that save ended, also while the window is busy.
+    save_ended: Option<Receiver<()>>,
 }
 
 impl OpenDocument {
     /// With whether the `document` came with a Draft.
     pub fn new(document: Arc<Document>, draft: bool) -> Self {
         Self {
+            waiting: waiting(&document),
+            lost: false,
             document,
             editor: None,
             caret: 0,
@@ -87,6 +100,7 @@ impl OpenDocument {
             looking: Task::ready(()),
             keeping: None,
             saving: None,
+            save_ended: None,
         }
     }
 
@@ -100,9 +114,24 @@ impl OpenDocument {
         self.draft
     }
 
-    /// Whether no save is under way, and all is in the file or kept as a Draft.
+    /// Whether there ever were changes.
+    pub fn was_changed(&self) -> bool {
+        self.touched
+    }
+
+    /// Whether all is in the file or kept as a Draft.
+    fn is_kept(&self) -> bool {
+        self.kept == self.changes && self.not_kept.is_none()
+    }
+
+    /// Whether, besides, no save is under way.
     fn safe(&self) -> bool {
-        self.saving.is_none() && self.kept == self.changes && self.not_kept.is_none()
+        self.saving.is_none() && self.is_kept()
+    }
+
+    /// Whether the connection was lost in a save since this was last asked.
+    fn take_lost(&mut self) -> bool {
+        mem::take(&mut self.lost)
     }
 
     /// Puts the caret at the `offset` of the Document's text.
@@ -188,7 +217,7 @@ impl OpenDocument {
     pub fn conflict(&self) -> Option<&Theirs> {
         match self.problem.as_ref()? {
             Why::Conflict(theirs) => Some(theirs),
-            Why::Failed(_) => None,
+            Why::Waiting | Why::Failed(_) => None,
         }
     }
 
@@ -208,17 +237,18 @@ impl OpenDocument {
         self.file_new = false;
         self.take_source(cx);
         let (document, changes) = (self.document.clone(), self.changes);
-        let found = cx.background_spawn(async move {
+        let found = cx.background_spawn(smol::unblock(move || {
             if let Some(theirs) = &mine {
                 document.keep_mine(theirs);
             }
             // The tree shows a Document that is gone only when its Draft is kept. `keeping` tells
             // when that fails.
             let _ = document.keep();
-            (document.find_conflict(), document.has_draft())
-        });
+            let found = document.find_conflict();
+            (found, document.has_draft(), document.waiting().is_some())
+        }));
         self.looking = cx.spawn(async move |this, cx| {
-            let (found, draft) = found.await;
+            let (found, draft, waiting) = found.await;
             // Fails only once the Document is closed.
             let _ = this.update(cx, |this, cx| {
                 match found {
@@ -236,6 +266,7 @@ impl OpenDocument {
                     // A save tells of it.
                     Err(_) => {}
                 }
+                this.waiting.take_if(|_| !waiting);
                 cx.notify();
             });
         });
@@ -380,6 +411,7 @@ impl OpenDocument {
     ) {
         self.replace(document, edits, window, cx);
         self.draft = self.document.has_draft();
+        self.waiting = waiting(&self.document);
         self.touched |= self.draft;
         self.file_changed(cx);
     }
@@ -394,11 +426,13 @@ impl OpenDocument {
     fn settle_as_saved(&mut self) {
         self.draft = false;
         self.problem = None;
+        self.waiting = None;
         self.not_kept = None;
         self.kept = self.changes;
         self.looking = Task::ready(());
         self.keeping = None;
         self.saving = None;
+        self.save_ended = None;
     }
 
     /// Settles a Conflict with what is in the editor, for the next save.
@@ -408,16 +442,48 @@ impl OpenDocument {
         }
     }
 
-    /// Saves in the background. Only for when the user asks: nothing else writes to the file.
-    pub fn save(&mut self, cx: &mut Context<Self>) {
+    /// Saves in the background. Only for when the user asks: nothing else writes to the file. Unless
+    /// the Vault is `connected`, the text as it is now waits for that.
+    pub fn save(&mut self, connected: bool, cx: &mut Context<Self>) {
         if self.untouched() {
             return;
         }
         self.take_source(cx);
         // The save finds a Conflict itself.
         self.looking = Task::ready(());
-        let (document, changes) = (self.document.clone(), self.changes);
-        let saved = cx.background_spawn(async move { document.save() });
+        self.document.ask_to_save();
+        if connected || self.document.waiting().is_none() {
+            self.start_save(self.changes, cx);
+        } else {
+            self.problem = None;
+            self.waiting = Some(self.changes);
+            self.saving = None;
+            self.save_ended = None;
+            self.keep(cx);
+        }
+        cx.notify();
+    }
+
+    /// Does the save that waits, if there is one.
+    pub fn save_waiting(&mut self, cx: &mut Context<Self>) {
+        if let Some(changes) = self.waiting.filter(|_| self.saving.is_none()) {
+            self.start_save(changes, cx);
+            cx.notify();
+        }
+    }
+
+    /// Does the save that the user asked for after the `changes`.
+    fn start_save(&mut self, changes: usize, cx: &mut Context<Self>) {
+        let document = self.document.clone();
+        let (end, ended) = channel();
+        self.save_ended = Some(ended);
+        // Not among the other tasks: it may take long.
+        let saved = smol::unblock(move || {
+            let saved = document.save_asked();
+            // Fails when nobody waits for it.
+            let _ = end.send(());
+            saved
+        });
         self.saving = Some(cx.spawn(async move |this, cx| {
             let saved = saved.await;
             // Fails only once the Document is closed.
@@ -433,11 +499,11 @@ impl OpenDocument {
                 cx.notify();
             });
         }));
-        cx.notify();
     }
 
     /// The Document was saved as it was after the `changes`.
     fn end_save(&mut self, saved: Result<(), Unsaved>, changes: usize) {
+        let waited = self.waiting.take().is_some();
         self.problem = None;
         self.not_kept = None;
         match saved {
@@ -448,27 +514,36 @@ impl OpenDocument {
                 self.file_new = true;
             }
             Err(unsaved) => {
-                self.problem = Some(unsaved.why);
                 self.not_kept = unsaved.not_kept;
-                self.failure_new = true;
+                if matches!(unsaved.why, Why::Waiting) {
+                    self.waiting = Some(changes);
+                    // Else it is tried again no sooner than the Vault is looked at.
+                    self.lost = !waited;
+                    self.failure_new |= !waited || self.not_kept.is_some();
+                } else {
+                    self.problem = Some(unsaved.why);
+                    self.failure_new = true;
+                }
             }
         }
-        if self.not_kept.is_none() {
+        if self.not_kept.is_none() && changes <= self.changes {
             self.kept = self.kept.max(changes);
         }
     }
 
-    /// Ends the save that is under way, and keeps the Draft, before it returns: for when the app
-    /// quits or the file goes.
+    /// Lets the save that is under way end, and keeps the Draft, before it returns: for when the app
+    /// quits or the file goes. Does not wait long for another Machine: then the save is kept too.
     pub fn keep_now(&mut self, cx: &mut Context<Self>) {
         if self.untouched() {
             return;
         }
-        // Before the source is taken, which the user did not ask to save.
-        if self.saving.take().is_some() {
-            let saved = self.document.save();
-            self.end_save(saved, self.changes);
-            self.draft = true;
+        if let Some(ended) = self.save_ended.take() {
+            // Fails once it ended.
+            let _ = if self.document.vault().host().is_some() {
+                ended.recv_timeout(LAST_SAVE).ok()
+            } else {
+                ended.recv().ok()
+            };
         }
         self.take_source(cx);
         let kept = self.document.keep();
@@ -521,6 +596,10 @@ impl Markcenter {
         self.follow_file(document, cx);
         self.follow_changes(cx);
         self.mark_draft(document, cx);
+        if document.update(cx, |document, _| document.take_lost()) {
+            // Has the window tell of it, and go on once it is back.
+            self.outside.check();
+        }
         if !self.left.contains(document) {
             return;
         }
@@ -529,6 +608,9 @@ impl Markcenter {
             let (title, cause) = match (&state.problem, &state.not_kept) {
                 (Some(why), not_kept) => (not_saved(), cause(why, not_kept.as_ref())),
                 (None, Some(error)) => (not_kept_title(), error.to_string()),
+                (None, None) if state.waiting.is_some() => {
+                    (not_saved(), cause(&Why::Waiting, None))
+                }
                 (None, None) => return,
             };
             let message = format!("{}: {cause}", state.document.path());
@@ -548,7 +630,8 @@ impl Markcenter {
     /// Saves the open Document, as the user asks for.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(document) = self.open_editor().cloned() {
-            document.update(cx, |document, cx| document.save(cx));
+            let connected = self.opened_vault().is_some_and(Vault::is_connected);
+            document.update(cx, |document, cx| document.save(connected, cx));
         }
     }
 
@@ -561,7 +644,7 @@ impl Markcenter {
         }
         self.left.retain(|left| !left.read(cx).safe());
         cx.notify();
-        documents.iter().all(|document| document.read(cx).safe())
+        documents.iter().all(|document| document.read(cx).is_kept())
     }
 
     /// Keeps every Draft, then has the app `quit`. When that would lose one, asks before.
@@ -606,7 +689,7 @@ impl Markcenter {
 
     /// The source of the open Document, when that is what to show.
     pub fn source(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
-        if self.mode() == Mode::Read {
+        if self.mode(cx) == Mode::Read {
             return None;
         }
         let document = self.open_editor()?.clone();
@@ -636,7 +719,7 @@ impl Markcenter {
     /// Whether the open Document has changes that are not saved.
     pub fn save_status(&self, cx: &Context<Self>) -> Option<Div> {
         let document = self.open_editor()?.read(cx);
-        if self.mode() == Mode::Read && document.untouched() {
+        if self.mode(cx) == Mode::Read && document.untouched() {
             return None;
         }
         let theme = cx.theme();
@@ -646,6 +729,16 @@ impl Markcenter {
             (tr("Conflict", "충돌"), theme.danger)
         } else if document.problem.is_some() {
             (tr("Save failed", "저장 실패"), theme.danger)
+        } else if let Some(changes) = document.waiting {
+            let text = if changes == document.changes {
+                tr("Waiting to save", "저장 대기 중")
+            } else {
+                tr(
+                    "Unsaved changes, an earlier save waits",
+                    "저장하지 않은 변경, 이전 저장은 대기 중",
+                )
+            };
+            (text, theme.foreground)
         } else if document.draft {
             (
                 tr("Unsaved changes", "저장하지 않은 변경"),
@@ -730,12 +823,24 @@ fn cause(why: &Why, not_kept: Option<&io::Error>) -> String {
             "파일이 앱 밖에서 바뀌거나 지워져 그대로 두었습니다.",
         )
         .to_owned(),
+        Why::Waiting => tr(
+            "It is saved once its vault is open and connected.",
+            "Vault가 열려 있고 연결되면 저장합니다.",
+        )
+        .to_owned(),
         Why::Failed(error) => error.to_string(),
     };
     match not_kept {
         Some(error) => format!("{why} / {error}"),
         None => why,
     }
+}
+
+/// The `waiting` of a Document that was just opened.
+fn waiting(document: &Document) -> Option<usize> {
+    let as_it_is = document.waiting()?;
+    // An earlier text has no number.
+    Some(if as_it_is { 0 } else { usize::MAX })
 }
 
 /// Colors the source in the editor.

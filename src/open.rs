@@ -93,8 +93,8 @@ impl Markcenter {
         self.vault.as_ref()
     }
 
-    /// Whether the open Vault can only be read, as those on other Machines for now.
-    pub fn is_read_only(&self) -> bool {
+    /// Whether the open Vault is on another Machine.
+    pub fn is_elsewhere(&self) -> bool {
         self.vault
             .as_ref()
             .is_some_and(|vault| vault.host().is_some())
@@ -238,17 +238,15 @@ impl Markcenter {
                         media::refresh_images(cx);
                         let text = this.navigation.end_reading(&view.text, cx);
                         let document = edited.unwrap_or_else(|| {
-                            let document = cx.new(|_| OpenDocument::new(document, draft));
-                            cx.observe(&document, |this, document, cx| {
-                                this.document_changed(&document, cx);
-                            })
-                            .detach();
-                            document
+                            Self::follow(OpenDocument::new(document, draft), cx)
                         });
                         this.left.retain(|left| *left != document);
                         if draft {
                             // Whatever became of the file since.
                             document.update(cx, |document, cx| document.file_changed(cx));
+                        }
+                        if this.opened_vault().is_some_and(Vault::is_connected) {
+                            document.update(cx, |document, cx| document.save_waiting(cx));
                         }
                         Content::Document {
                             text,
@@ -275,6 +273,15 @@ impl Markcenter {
             });
         });
         cx.notify();
+    }
+
+    pub fn follow(document: OpenDocument, cx: &mut Context<Self>) -> Entity<OpenDocument> {
+        let document = cx.new(|_| document);
+        cx.observe(&document, |this, document, cx| {
+            this.document_changed(&document, cx);
+        })
+        .detach();
+        document
     }
 
     /// Asks for a folder, and adds it as a Vault.

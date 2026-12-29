@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "each test file uses a part of it")]
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -102,4 +103,35 @@ impl Server {
     pub fn vault(&self, path: &str) -> Vault {
         Vault::remote(self.place(path))
     }
+}
+
+/// Every kind of Machine that this computer can play: what to run before `ssh` goes on. Each has
+/// a folder of its own for programs, `bin`.
+pub fn machines(server: &Server) -> Vec<(&'static str, String)> {
+    let bin = server.path("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let mut machines = vec![("as it is", String::new())];
+    if Path::new("/bin/dash").exists() {
+        symlink("/bin/dash", bin.join("sh")).unwrap();
+        let path = format!("PATH='{}':\"$PATH\"", bin.display());
+        machines.push(("dash", path));
+        // On a Mac this has the commands of BSD, whatever else is installed.
+        let path = format!("PATH='{}':/usr/bin:/bin", bin.display());
+        machines.push(("dash with the commands of the system", path));
+    }
+    for (name, missing) in [("no git", "git"), ("no stat and no git", "stat git")] {
+        let bin = server.path(&name.replace(' ', "-"));
+        fs::create_dir_all(&bin).unwrap();
+        for program in [
+            "sh", "find", "cat", "ls", "stat", "git", "cmp", "cp", "ln", "mkdir", "mv", "rm", "wc",
+        ] {
+            let found = ["/usr/bin", "/bin"].map(|folder| Path::new(folder).join(program));
+            let found = found.iter().find(|program| program.exists());
+            if let Some(found) = found.filter(|_| !missing.contains(program)) {
+                symlink(found, bin.join(program)).unwrap();
+            }
+        }
+        machines.push((name, format!("PATH='{}'", bin.display())));
+    }
+    machines
 }
