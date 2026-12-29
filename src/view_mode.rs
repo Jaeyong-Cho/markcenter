@@ -12,6 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use markcenter::compare::Edits;
 use markcenter::language::tr;
 use markcenter::layout::Mode;
 use markcenter::view_text::ViewText;
@@ -97,6 +98,8 @@ pub struct ViewUpdate {
     task: Option<Task<()>>,
     /// What the view was given and does not show yet, with the `changes` that it was made of.
     parsing: Vec<(ViewText, usize)>,
+    /// What another program changed in the text that the view shows.
+    edits: Option<Edits>,
 }
 
 impl Scrolling {
@@ -484,6 +487,21 @@ impl Markcenter {
         self.follow_changes(cx);
     }
 
+    /// Renders the open Document as another program left it, which the `edits` lead to. What the user
+    /// sees stays in its place.
+    pub fn show_edits(&mut self, made: ViewText, edits: Edits, cx: &mut Context<Self>) {
+        let Content::Document {
+            document, update, ..
+        } = &mut self.content
+        else {
+            return;
+        };
+        update.task = None;
+        update.edits = Some(edits);
+        let made_of = document.read(cx).changes;
+        self.show_update(made, made_of, cx);
+    }
+
     fn show_update(&mut self, made: ViewText, made_of: usize, cx: &mut Context<Self>) {
         let Content::Document { text, update, .. } = &mut self.content else {
             return;
@@ -529,7 +547,12 @@ impl Markcenter {
         let Some((made, made_of)) = update.parsing.drain(..=ix).next_back() else {
             return;
         };
-        self.navigation.change_rows(view.changed_rows(&made));
+        let top = update.edits.take().and_then(|edits| {
+            let top = text.read(cx).list_state().logical_scroll_top().item_ix;
+            let start = edits.moved(view.to_source(view.row_start(top)?));
+            Some(made.row_at(made.from_source(start))?.0)
+        });
+        self.navigation.change_rows(view.changed_rows(&made), top);
         **view = made;
         *changes = made_of;
         if std::mem::take(&mut update.then_read) {

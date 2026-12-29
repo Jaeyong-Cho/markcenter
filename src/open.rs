@@ -16,12 +16,12 @@ use gpui_kit::*;
 use markcenter::document::Document;
 use markcenter::language::tr;
 use markcenter::layout::Opened;
-use markcenter::link::Documents;
 use markcenter::vault::{Entry, Vault};
 use markcenter::view_text::ViewText;
 
 use crate::editor::OpenDocument;
 use crate::navigate::{Navigation, Position};
+use crate::outside::Outside;
 use crate::view_mode::ViewUpdate;
 use crate::{Markcenter, drafts, media};
 
@@ -86,7 +86,7 @@ impl Markcenter {
         self.navigation = Navigation::default();
         self.reading = Task::ready(());
         self.listing = Listing::Loading;
-        self.walk = Task::ready(());
+        self.outside = Outside::default();
         self.tree.update(cx, |tree, cx| tree.set_items([], cx));
         cx.notify();
     }
@@ -106,7 +106,7 @@ impl Markcenter {
         if let Some(document) = document {
             self.open_document(document, cx);
         }
-        self.refresh(None, cx);
+        self.watch_vault(Vault::local(folder), cx);
     }
 
     /// Lists the open Vault again, and shows the item at the path `show` in the tree.
@@ -114,33 +114,13 @@ impl Markcenter {
         let Some(vault) = self.opened_vault().map(Vault::local) else {
             return;
         };
-        let entries = cx.background_spawn(async move {
-            let entries = vault.entries()?;
-            let documents = entries.iter().filter(|entry| !entry.folder);
-            let documents = Documents::new(documents.map(|entry| entry.path.clone()).collect());
-            Ok((entries, documents))
-        });
-        self.walk = cx.spawn(async move |this, cx| {
-            let entries = entries.await;
-            // Fails only once the window is gone.
-            let _ = this.update(cx, |this, cx| {
-                this.listing = match entries {
-                    Ok((entries, documents)) => {
-                        this.fill_tree(entries, show, cx);
-                        this.navigation.set_documents(documents);
-                        Listing::Listed
-                    }
-                    Err(error) => Listing::Failed(error),
-                };
-                this.settle(cx);
-                cx.notify();
-            });
-        });
+        let entries = cx.background_spawn(async move { vault.entries() });
+        self.list(entries, show, cx);
     }
 
     /// Shows the `entries`, with the same folders unfolded as before. Selects the item at the path
     /// `show`, or else the folder that was selected, or else the open Document.
-    fn fill_tree(&mut self, entries: Vec<Entry>, show: Option<String>, cx: &mut Context<Self>) {
+    pub fn fill_tree(&mut self, entries: Vec<Entry>, show: Option<String>, cx: &mut Context<Self>) {
         let open = self.opened_document().map(SharedString::new);
         self.tree.update(cx, |tree, cx| {
             // Where the user scrolled to stays, unless there is something to show.
@@ -251,6 +231,7 @@ impl Markcenter {
                 }
                 this.place_caret(cx);
                 this.settle(cx);
+                this.catch_up(cx);
                 // Typed while it was read.
                 this.follow_changes(cx);
                 this.edit_new_document(cx);

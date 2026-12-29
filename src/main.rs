@@ -10,6 +10,7 @@ mod finder;
 mod media;
 mod navigate;
 mod open;
+mod outside;
 mod panel;
 mod problem;
 mod sidebar;
@@ -43,6 +44,7 @@ use find_bar::FindBar;
 use finder::FindBy;
 use navigate::{HeadingLink, Navigation};
 use open::{Content, Listing};
+use outside::Outside;
 use panel::ResizeDrag;
 use update_button::Update;
 use view_mode::Scrolling;
@@ -75,8 +77,8 @@ struct Markcenter {
     /// The path of a Document that was just created, until it is open.
     new_document: Option<String>,
     find_bar: Option<FindBar>,
-    /// Replacing one of these stops it.
-    walk: Task<()>,
+    outside: Outside,
+    /// Replacing it stops it.
     reading: Task<()>,
     update: Update,
     /// Replacing it checks at once.
@@ -112,6 +114,7 @@ impl Markcenter {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.reload_vaults(cx);
+                this.outside.check();
                 this.update_check = update_button::check(cx);
             } else {
                 this.save(cx);
@@ -143,7 +146,7 @@ impl Markcenter {
             navigation: Navigation::default(),
             new_document: None,
             find_bar: None,
-            walk: Task::ready(()),
+            outside: Outside::default(),
             reading: Task::ready(()),
             update: Update::None,
             update_check: update_button::check(cx),
@@ -209,6 +212,9 @@ impl Markcenter {
                 "이 문서는 너무 길거나 UTF-8 텍스트가 아닙니다.",
             )
             .into(),
+            Content::Failed(error) if error.kind() == io::ErrorKind::NotFound => {
+                tr("This document was deleted.", "지워진 문서입니다.").into()
+            }
             Content::Failed(error) => tr(
                 format!("This document cannot be read: {error}"),
                 format!("이 문서를 읽을 수 없습니다: {error}"),
@@ -403,7 +409,7 @@ impl Render for Markcenter {
                     .children(self.update_problem(cx))
                     .children(self.save_problem(cx))
                     .children(self.find_bar(cx))
-                    .child(shown),
+                    .child(self.compared(cx).unwrap_or(shown)),
             )
             .children(panel::right(self.layout.right, cx))
     }

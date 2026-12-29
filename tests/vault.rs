@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
-use markcenter::vault::{SaveError, Vault};
+use markcenter::vault::{SaveError, Vault, add_documents};
 use tempfile::TempDir;
 
 /// The Vault in `folder`.
@@ -260,4 +260,28 @@ fn a_document_in_a_read_only_folder_is_not_saved() {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(saved, Err(SaveError::Failed(_))), "{saved:?}");
     assert_eq!(fs::read_to_string(dir.path().join("a.md")).unwrap(), "a.md");
+}
+
+#[test]
+fn documents_that_are_gone_can_be_added_in_their_places() {
+    let dir = folder_with(&["b/x.md", "c.md"]);
+    let vault = open(dir.path());
+    let mut entries = vault.entries().unwrap();
+
+    let gone = ["a/deep/y.md", "b/a.md", "c.md"];
+    add_documents(&mut entries, gone.map(String::from).to_vec());
+
+    let paths: Vec<_> = entries.iter().map(|entry| &*entry.path).collect();
+    assert_eq!(
+        paths,
+        [
+            "a",
+            "a/deep",
+            "a/deep/y.md",
+            "b",
+            "b/a.md",
+            "b/x.md",
+            "c.md"
+        ]
+    );
 }

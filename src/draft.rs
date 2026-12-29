@@ -41,9 +41,8 @@ impl Drafts {
         }
     }
 
-    /// The Documents with a Draft in the item at `path` of the `vault`: that Document itself, or
-    /// those below that folder.
-    pub fn within(&self, vault: &str, path: &str) -> io::Result<Vec<String>> {
+    /// The paths of the Documents in the `vault` that have one.
+    pub fn documents(&self, vault: &str) -> io::Result<Vec<String>> {
         let files = match fs::read_dir(&self.folder) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             files => files?,
@@ -55,12 +54,21 @@ impl Drafts {
             let draft = draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok());
             if let Some(draft) = draft
                 && draft.vault == vault
-                && is_within(&draft.document, path)
             {
                 documents.push(draft.document);
             }
         }
         documents.sort();
+        // One that is being kept is there twice.
+        documents.dedup();
+        Ok(documents)
+    }
+
+    /// Those of the `documents` in the item at `path` of the `vault`: that Document itself, or those
+    /// below that folder.
+    pub fn within(&self, vault: &str, path: &str) -> io::Result<Vec<String>> {
+        let mut documents = self.documents(vault)?;
+        documents.retain(|document| is_within(document, path));
         Ok(documents)
     }
 

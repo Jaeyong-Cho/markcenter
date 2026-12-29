@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::{fs, io};
@@ -86,7 +86,21 @@ impl Global for Stale {}
 
 /// Has images that may have changed load again when they are next drawn.
 pub fn refresh_images(cx: &mut App) {
-    for image in mem::take(&mut cx.default_global::<Stale>().0) {
+    let images = mem::take(&mut cx.default_global::<Stale>().0);
+    load_again(images, cx);
+}
+
+/// Has the images in the `files` load again when they are next drawn.
+pub fn refresh_files(files: &HashSet<PathBuf>, cx: &mut App) {
+    let stale = &mut cx.default_global::<Stale>().0;
+    let changed =
+        |image: &Resource| matches!(image, Resource::Path(file) if files.contains(&**file));
+    let images = stale.extract_if(changed).collect();
+    load_again(images, cx);
+}
+
+fn load_again(images: HashSet<Resource>, cx: &mut App) {
+    for image in images {
         if let Some(Ok(loaded)) = cx.fetch_asset::<ImgResourceLoader>(&image) {
             cx.drop_image(loaded, None);
         }

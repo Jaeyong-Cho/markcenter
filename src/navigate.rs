@@ -71,6 +71,8 @@ pub struct Navigation {
     /// What an edit did to the rows of `text`, which is not drawn yet: the rows that go, and how
     /// many come in their place.
     changed_rows: Option<(Range<usize>, usize)>,
+    /// The row that then is at the top, when that is known better than from the `changed_rows`.
+    top_row: Option<usize>,
     /// Goes to a line within a block. Replacing it stops it.
     scrolling: Option<Task<()>>,
 }
@@ -88,6 +90,11 @@ impl Navigation {
     /// Whether the open Document still has to go somewhere.
     pub fn is_going(&self) -> bool {
         self.going.is_some()
+    }
+
+    /// Has the open Document start at its top, once its text is there.
+    pub fn start_at_top(&mut self) {
+        self.going = Some(Position::Top);
     }
 
     pub fn is_reading(&self) -> bool {
@@ -137,14 +144,15 @@ impl Navigation {
         state.clone()
     }
 
-    pub fn change_rows(&mut self, changed: (Range<usize>, usize)) {
+    pub fn change_rows(&mut self, changed: (Range<usize>, usize), top: Option<usize>) {
         self.changed_rows = Some(changed);
+        self.top_row = top;
     }
 
     /// Tells the `list` which rows changed, before it is drawn. It would go to the top when it finds
     /// their number changed.
     fn update_rows(&mut self, list: &ListState, count: usize) {
-        let changed = self.changed_rows.take();
+        let (changed, mut row) = (self.changed_rows.take(), self.top_row.take());
         if mem::take(&mut self.stale_rows) {
             list.reset(count);
             return;
@@ -152,20 +160,22 @@ impl Navigation {
         let Some((rows, new)) = changed else {
             return;
         };
-        // The view does it by itself when text was only added at the end.
-        if list.item_count() == count {
-            return;
-        }
-        // It was not drawn with those before.
-        if list.item_count() + new != count + rows.len() {
-            list.reset(count);
-            return;
-        }
         let top = list.logical_scroll_top();
-        list.splice(rows.clone(), new);
-        if rows.contains(&top.item_ix) {
+        // The view does it by itself when text was only added at the end.
+        if list.item_count() != count {
+            if list.item_count() + new == count + rows.len() {
+                list.splice(rows.clone(), new);
+                if rows.contains(&top.item_ix) {
+                    row = row.or(Some(top.item_ix.min(count.saturating_sub(1))));
+                }
+            } else {
+                // It was not drawn with those before.
+                list.reset(count);
+            }
+        }
+        if let Some(row) = row {
             list.scroll_to(ListOffset {
-                item_ix: top.item_ix.min(count.saturating_sub(1)),
+                item_ix: row,
                 ..top
             });
         }

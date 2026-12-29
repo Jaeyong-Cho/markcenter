@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use markcenter::document::{self, Document, Unsaved};
+use markcenter::document::{self, Document, Theirs, Unsaved, Why};
 use markcenter::draft::{Draft, Drafts};
-use markcenter::vault::{SaveError, Trash, Vault};
+use markcenter::vault::{Trash, Vault};
 use tempfile::TempDir;
 
 /// A Vault with one Document, and the folder for Drafts.
@@ -65,8 +65,16 @@ fn saved(file: &str, edited: &str) -> String {
 
 fn assert_changed(saved: Result<(), Unsaved>) {
     let unsaved = saved.unwrap_err();
-    assert!(matches!(unsaved.why, SaveError::Changed), "{unsaved:?}");
+    assert!(matches!(unsaved.why, Why::Conflict(_)), "{unsaved:?}");
     assert!(unsaved.not_kept.is_none(), "{unsaved:?}");
+}
+
+/// The Conflict that a save of the `document` runs into.
+fn conflict(document: &Document) -> Theirs {
+    match document.save().unwrap_err().why {
+        Why::Conflict(theirs) => theirs,
+        Why::Failed(error) => panic!("{error}"),
+    }
 }
 
 #[test]
@@ -210,6 +218,200 @@ fn a_draft_that_the_file_already_holds_is_none() {
     // Also from then on.
     folders.write("newer");
     assert_eq!(folders.open().source(), "newer");
+}
+
+#[test]
+fn a_conflict_tells_what_the_file_holds() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+
+    folders.write("theirs");
+    assert_eq!(conflict(&document), Theirs::Text("theirs".into()));
+    // Also after a restart.
+    assert_eq!(conflict(&folders.open()), Theirs::Text("theirs".into()));
+
+    fs::write(folders.file(), b"caf\xe9").unwrap();
+    assert_eq!(conflict(&document), Theirs::NoText);
+
+    fs::remove_file(folders.file()).unwrap();
+    assert_eq!(conflict(&document), Theirs::Deleted);
+}
+
+#[test]
+fn a_save_by_the_app_is_no_change_outside() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    document.save().unwrap();
+    // Not saved yet.
+    document.set_source("mine, later");
+    assert!(!document.is_changed_outside());
+
+    folders.write("theirs");
+    assert!(document.is_changed_outside());
+
+    fs::remove_file(folders.file()).unwrap();
+    assert!(document.is_changed_outside());
+}
+
+#[test]
+fn looking_for_a_conflict_finds_it_without_a_save() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    document.find_conflict().unwrap();
+    assert_eq!(folders.read(), "a");
+
+    folders.write("theirs");
+    assert_changed(document.find_conflict());
+    assert_eq!(folders.read(), "theirs");
+    // The Draft is kept.
+    assert_eq!(folders.open().source(), "mine");
+
+    folders.write("a");
+    document.find_conflict().unwrap();
+    assert_eq!(folders.read(), "a");
+}
+
+#[test]
+fn a_document_without_a_draft_has_no_conflict() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    folders.write("theirs");
+    document.find_conflict().unwrap();
+}
+
+#[test]
+fn the_same_change_on_both_sides_is_no_conflict() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("same");
+    folders.write("same");
+
+    document.save().unwrap();
+
+    document.set_source("next");
+    document.save().unwrap();
+    assert_eq!(folders.read(), "next");
+}
+
+#[test]
+fn keeping_mine_replaces_what_the_file_holds() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    folders.write("theirs");
+    let theirs = conflict(&document);
+
+    document.keep_mine(&theirs).unwrap();
+
+    assert_eq!(folders.read(), "mine");
+    assert!(!folders.open().has_draft());
+    // Saved as usual from then on.
+    document.set_source("mine, later");
+    document.save().unwrap();
+    assert_eq!(folders.read(), "mine, later");
+}
+
+#[test]
+fn keeping_mine_spares_a_change_that_the_user_has_not_seen() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    folders.write("theirs");
+    let theirs = conflict(&document);
+    folders.write("newer");
+
+    assert_changed(document.keep_mine(&theirs));
+
+    assert_eq!(folders.read(), "newer");
+    assert_eq!(folders.open().source(), "mine");
+}
+
+#[test]
+fn keeping_mine_brings_a_deleted_document_back_with_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("deep/er");
+    let file = folder.join("a.md");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&file, "a").unwrap();
+    let drafts = tempfile::tempdir().unwrap();
+    let drafts = Drafts::new(drafts.path());
+    let vault = Vault::local(dir.path());
+    let document = Document::open(vault, "deep/er/a.md".into(), drafts);
+    let document = document.unwrap().unwrap();
+    document.set_source("mine");
+    fs::remove_dir_all(dir.path().join("deep")).unwrap();
+    let theirs = conflict(&document);
+
+    document.keep_mine(&theirs).unwrap();
+
+    assert_eq!(fs::read_to_string(file).unwrap(), "mine");
+}
+
+#[test]
+fn keeping_mine_spares_a_document_that_came_back() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    fs::remove_file(folders.file()).unwrap();
+    let theirs = conflict(&document);
+    folders.write("theirs");
+
+    assert_changed(document.keep_mine(&theirs));
+
+    assert_eq!(folders.read(), "theirs");
+}
+
+/// The app could not tell whether it is still what the user saw.
+#[test]
+fn keeping_mine_does_not_replace_what_is_no_text() {
+    let folders = Folders::new("a");
+    let document = folders.open();
+    document.set_source("mine");
+    fs::write(folders.file(), b"caf\xe9").unwrap();
+    let theirs = conflict(&document);
+
+    assert_changed(document.keep_mine(&theirs));
+
+    assert_eq!(fs::read(folders.file()).unwrap(), b"caf\xe9");
+}
+
+#[test]
+fn reading_theirs_leaves_the_draft_until_it_is_discarded() {
+    let folders = Folders::new("a\n");
+    let document = folders.open();
+    document.set_source("mine\n");
+    folders.write("theirs\r\n");
+    conflict(&document);
+
+    let theirs = document.read_again().unwrap().unwrap();
+
+    assert_eq!(theirs.text(), "theirs\r\n");
+    assert!(!theirs.has_draft());
+    assert_eq!(folders.open().source(), "mine\n");
+    document.discard_draft().unwrap();
+    assert_eq!(folders.open().source(), "theirs\n");
+    // With the line breaks of the file.
+    theirs.set_source("theirs\nnew\n");
+    theirs.save().unwrap();
+    assert_eq!(folders.read(), "theirs\r\nnew\r\n");
+}
+
+/// So that they can be shown when their Documents are gone.
+#[test]
+fn the_kept_drafts_of_a_vault_can_be_listed() {
+    let folders = Folders::new("a");
+    let vault = Vault::local(folders.vault.path()).id();
+    assert!(folders.drafts().documents(&vault).unwrap().is_empty());
+    let document = folders.open();
+    document.set_source("mine");
+    folders.write("theirs");
+    conflict(&document);
+
+    assert_eq!(folders.drafts().documents(&vault).unwrap(), ["a.md"]);
+    assert!(folders.drafts().documents("other").unwrap().is_empty());
 }
 
 #[test]

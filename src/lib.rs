@@ -1,5 +1,6 @@
 pub mod alignment;
 pub mod assist;
+pub mod compare;
 pub mod document;
 pub mod draft;
 pub mod heading;
@@ -16,3 +17,4 @@ pub mod update;
 pub mod vault;
 pub mod vault_list;
 pub mod view_text;
+pub mod watch;
