@@ -113,6 +113,34 @@ fn nothing_is_created_in_place_of_what_is_there() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_lack_of_permission_is_told_from_a_name_that_is_taken() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let folders = Folders::new(&["guide/a.md"]);
+    let vault = folders.vault();
+    let guide = folders.folder.path().join("guide");
+    fs::set_permissions(&guide, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let denied = [
+        vault.create_document("guide/new.md"),
+        vault.create_folder("guide/new"),
+    ];
+    let taken = vault.create_document("guide/a.md");
+
+    fs::set_permissions(&guide, fs::Permissions::from_mode(0o755)).unwrap();
+    for created in denied {
+        match created {
+            Err(CreateError::Failed(error)) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(matches!(taken, Err(CreateError::Exists)), "{taken:?}");
+}
+
 /// Where a check before the write would see nothing, as for a file that appears in between.
 #[cfg(unix)]
 #[test]
