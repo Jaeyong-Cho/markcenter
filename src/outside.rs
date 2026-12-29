@@ -30,7 +30,8 @@ use crate::{Markcenter, drafts, media};
 #[derive(Default)]
 pub struct Outside {
     watch: Option<Watch>,
-    entries: Vec<Entry>,
+    /// The path of the item to show in the tree, once it is listed.
+    show: Option<String>,
     /// Whether the open Document changed while it was read.
     missed: bool,
     comparison: Option<Comparison>,
@@ -90,12 +91,6 @@ impl Markcenter {
     pub fn watch_vault(&mut self, vault: Vault, cx: &mut Context<Self>) {
         let (send, reports) = smol::channel::unbounded();
         let watch = watch(vault, move |report| {
-            let report = report.map(|changes| {
-                let entries = changes.entries.iter().flatten();
-                let documents = entries.filter(|entry| !entry.folder);
-                let documents = documents.map(|entry| entry.path.clone()).collect();
-                (changes, Documents::new(documents))
-            });
             // Fails only once the Vault is closed.
             let _ = send.try_send(report);
         });
@@ -113,10 +108,10 @@ impl Markcenter {
     }
 
     /// Everything that follows the files of the Vault starts here.
-    fn vault_changed(&mut self, report: io::Result<(Changes, Documents)>, cx: &mut Context<Self>) {
+    fn vault_changed(&mut self, report: io::Result<Changes>, cx: &mut Context<Self>) {
         cx.notify();
-        let (changes, documents) = match report {
-            Ok(report) => report,
+        let changes = match report {
+            Ok(changes) => changes,
             Err(error) => {
                 self.outside.listing = None;
                 self.listing = Listing::Failed(error);
@@ -124,9 +119,7 @@ impl Markcenter {
             }
         };
         if let Some(entries) = changes.entries {
-            self.outside.entries = entries;
-            self.navigation.set_documents(documents);
-            self.list_documents(cx);
+            self.list(Task::ready(Ok(entries)), None, cx);
         }
         let Some(vault) = self.opened_vault() else {
             return;
@@ -151,25 +144,44 @@ impl Markcenter {
         }
     }
 
-    /// Fills the tree, also with the Documents that are gone but have a Draft.
-    fn list_documents(&mut self, cx: &mut Context<Self>) {
+    /// Shows the `entries` of the open Vault, and the item at the path `show` in the tree. Also shows
+    /// the Documents that are gone but have a Draft.
+    pub fn list(
+        &mut self,
+        entries: Task<io::Result<Vec<Entry>>>,
+        show: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(vault) = self.opened_vault().map(Vault::local) else {
             return;
         };
-        let mut entries = self.outside.entries.clone();
-        let entries = cx.background_spawn(async move {
+        if show.is_some() {
+            self.outside.show = show;
+        }
+        let listed = cx.background_spawn(async move {
+            let mut shown = entries.await?;
+            let documents = shown.iter().filter(|entry| !entry.folder);
+            let documents = Documents::new(documents.map(|entry| entry.path.clone()).collect());
             match drafts().documents(&vault.id()) {
-                Ok(documents) => add_documents(&mut entries, documents),
+                Ok(documents) => add_documents(&mut shown, documents),
                 Err(error) => eprintln!("The drafts cannot be listed: {error}"),
             }
-            entries
+            Ok((documents, shown))
         });
         self.outside.listing = Some(cx.spawn(async move |this, cx| {
-            let entries = entries.await;
+            let listed = listed.await;
             // Fails only once the window is gone.
             let _ = this.update(cx, |this, cx| {
-                this.fill_tree(entries, cx);
-                this.listing = Listing::Listed;
+                this.listing = match listed {
+                    Ok((documents, shown)) => {
+                        this.navigation.set_documents(documents);
+                        let is_listed = |show: &mut String| shown.iter().any(|it| it.path == *show);
+                        let show = this.outside.show.take_if(is_listed);
+                        this.fill_tree(shown, show, cx);
+                        Listing::Listed
+                    }
+                    Err(error) => Listing::Failed(error),
+                };
                 this.settle(cx);
                 cx.notify();
             });
@@ -188,7 +200,7 @@ impl Markcenter {
     /// Something about the `document`, open or left, is new.
     pub fn follow_file(&mut self, document: &Entity<OpenDocument>, cx: &mut Context<Self>) {
         if document.update(cx, |document, _| document.is_deletion_new()) {
-            self.list_documents(cx);
+            self.refresh(None, cx);
         }
         if self.open_editor() != Some(document) {
             return;
@@ -280,7 +292,7 @@ impl Markcenter {
             other => {
                 open.update(cx, |open, _| open.forget());
                 self.set_content(other.map_or_else(Content::Failed, |_| Content::NoText), cx);
-                self.list_documents(cx);
+                self.refresh(None, cx);
                 return;
             }
         };

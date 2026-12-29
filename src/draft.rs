@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::vault::{temporary_beside, write_through};
+use crate::vault::{is_within, temporary_beside, write_through};
 
 /// The folder that holds them, each in a file of its own.
 #[derive(Clone, Debug)]
@@ -49,19 +49,26 @@ impl Drafts {
         };
         let mut documents = Vec::new();
         for file in files {
-            let file = file?.path();
-            if file.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
-            // One may be saved and discarded at this moment.
-            let draft = fs::read(&file).ok();
+            // One that cannot be read stays where it is.
+            let draft = fs::read(file?.path()).ok();
             let draft = draft.and_then(|draft| serde_json::from_slice::<Draft>(&draft).ok());
-            documents.extend(
-                draft
-                    .filter(|draft| draft.vault == vault)
-                    .map(|d| d.document),
-            );
+            if let Some(draft) = draft
+                && draft.vault == vault
+            {
+                documents.push(draft.document);
+            }
         }
+        documents.sort();
+        // One that is being kept is there twice.
+        documents.dedup();
+        Ok(documents)
+    }
+
+    /// Those of the `documents` in the item at `path` of the `vault`: that Document itself, or those
+    /// below that folder.
+    pub fn within(&self, vault: &str, path: &str) -> io::Result<Vec<String>> {
+        let mut documents = self.documents(vault)?;
+        documents.retain(|document| is_within(document, path));
         Ok(documents)
     }
 

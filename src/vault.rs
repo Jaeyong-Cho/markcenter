@@ -10,6 +10,8 @@ use std::time::SystemTime;
 
 use ignore::{DirEntry, WalkBuilder};
 
+use crate::search::comparable;
+
 /// The longest Document the app shows. A longer one is slow to lay out.
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -17,6 +19,16 @@ const MAX_BYTES: u64 = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Vault {
     folder: PathBuf,
+    trash: Trash,
+}
+
+/// Where what is deleted goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trash {
+    /// That of the system.
+    System,
+    /// A folder that stands in for it in tests, on the same disk as the Vault.
+    Folder(PathBuf),
 }
 
 /// A Document, or a folder that may hold some.
@@ -41,12 +53,51 @@ impl From<io::Error> for SaveError {
     }
 }
 
+/// Why nothing was created.
+#[derive(Debug)]
+pub enum CreateError {
+    Name(BadName),
+    /// Something has the name.
+    Exists,
+    /// Git ignores the name, so the Vault would not show it.
+    Ignored,
+    Failed(io::Error),
+}
+
+impl From<io::Error> for CreateError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::AlreadyExists => Self::Exists,
+            _ => Self::Failed(error),
+        }
+    }
+}
+
+/// Why something cannot have a name, on one of the systems at least.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadName {
+    Empty,
+    /// It starts with a dot, so the Vault would not show it.
+    Hidden,
+    Character(char),
+    /// It ends in a dot or a space, which Windows drops.
+    End,
+    /// Windows has a device of that name.
+    Reserved,
+    TooLong,
+}
+
 impl Vault {
     /// The Vault in a folder of this computer.
     pub fn local(folder: impl Into<PathBuf>) -> Self {
         Self {
             folder: folder.into(),
+            trash: Trash::System,
         }
+    }
+
+    pub fn with_trash(self, trash: Trash) -> Self {
+        Self { trash, ..self }
     }
 
     /// What tells it from every other Vault, also after a restart of the app.
@@ -162,6 +213,97 @@ impl Vault {
         Ok(written?)
     }
 
+    /// Creates an empty Document at `path`, and the folders on the way that are missing. Returns its
+    /// path as `entries` gives it.
+    pub fn create_document(&self, path: &str) -> Result<String, CreateError> {
+        self.create(path, false)
+    }
+
+    /// Creates a folder, as `create_document` does a Document.
+    pub fn create_folder(&self, path: &str) -> Result<String, CreateError> {
+        self.create(path, true)
+    }
+
+    fn create(&self, path: &str, folder: bool) -> Result<String, CreateError> {
+        for name in path.split('/') {
+            check_name(name).map_err(CreateError::Name)?;
+        }
+        let mut created = Vec::new();
+        let result = self.create_all(path, folder, &mut created);
+        if result.is_err() {
+            for new in created.iter().rev() {
+                // Only what is still empty: another program may have used it already.
+                if new.is_dir() {
+                    let _ = fs::remove_dir(new);
+                } else if new.metadata().is_ok_and(|new| new.len() == 0) {
+                    let _ = fs::remove_file(new);
+                }
+            }
+        }
+        result
+    }
+
+    /// Adds to `created` all that it creates.
+    fn create_all(
+        &self,
+        path: &str,
+        folder: bool,
+        created: &mut Vec<PathBuf>,
+    ) -> Result<String, CreateError> {
+        // One by one, so that the folder of a Vault that is gone is not created.
+        for (slash, _) in path.match_indices('/') {
+            let parent = self.folder.join(&path[..slash]);
+            match fs::create_dir(&parent) {
+                Ok(()) => created.push(parent),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let new = self.folder.join(path);
+        // Both fail when something has the name, by the rules of the disk.
+        if folder {
+            fs::create_dir(&new)?;
+        } else {
+            File::create_new(&new)?;
+        }
+        created.push(new);
+        // Only now, since the rules of git tell files from folders.
+        self.listed(path).ok_or(CreateError::Ignored)
+    }
+
+    /// What `entries` calls the item at `path`. `None` when it leaves it out.
+    fn listed(&self, path: &str) -> Option<String> {
+        let sought = comparable(path);
+        let (folder, target) = (self.folder.clone(), PathBuf::from(&sought));
+        let on_the_way = move |found: &DirEntry| {
+            let found = found.path().strip_prefix(&folder).ok();
+            let found = found.and_then(Path::to_str);
+            found.is_some_and(|found| target.starts_with(comparable(found)))
+        };
+        let found: Vec<String> = self
+            .walk()
+            .filter_entry(on_the_way)
+            .build()
+            .filter_map(|found| Some(self.entry(&found.ok()?)?.path))
+            .filter(|found| comparable(found) == sought)
+            .collect();
+        // On some disks several differ only in case.
+        let exact = found.iter().find(|found| *found == path);
+        exact.or(found.first()).cloned()
+    }
+
+    /// Moves the Document or folder at `path` to the trash, with all that is in it.
+    pub fn delete(&self, path: &str) -> io::Result<()> {
+        let item = self.folder.join(path);
+        match &self.trash {
+            Trash::System => move_to_trash(&item),
+            Trash::Folder(trash) => {
+                let name = item.file_name().unwrap_or_default();
+                fs::rename(&item, trash.join(name))
+            }
+        }
+    }
+
     /// `None` for what a Vault does not show, the Vault's own folder included.
     fn entry(&self, found: &DirEntry) -> Option<Entry> {
         // That of a symlink itself, so that one to a folder is none.
@@ -262,6 +404,74 @@ pub(crate) fn write_through(file: &Path, text: &str) -> io::Result<()> {
     let mut file = File::create(file)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
+}
+
+fn move_to_trash(item: &Path) -> io::Result<()> {
+    #[allow(unused_mut, reason = "changed only on macOS")]
+    let mut trash = trash::TrashContext::new();
+    // The other way asks the Finder, for which the user would have to allow the app to control it.
+    #[cfg(target_os = "macos")]
+    trash::macos::TrashContextExtMacos::set_delete_method(
+        &mut trash,
+        trash::macos::DeleteMethod::NsFileManager,
+    );
+    trash.delete(item).map_err(|error| match error {
+        trash::Error::Unknown { description } | trash::Error::Os { description, .. } => {
+            io::Error::other(description)
+        }
+        error => io::Error::other(error),
+    })
+}
+
+/// Whether macOS, Linux and Windows all allow the `name`, and a Vault shows it.
+fn check_name(name: &str) -> Result<(), BadName> {
+    /// In bytes, as Linux counts. The others allow no less.
+    const MAX_LENGTH: usize = 255;
+    if name.is_empty() {
+        return Err(BadName::Empty);
+    }
+    if name.starts_with('.') {
+        return Err(BadName::Hidden);
+    }
+    let refused = |c: &char| c.is_control() || r#"<>:"/\|?*"#.contains(*c);
+    if let Some(refused) = name.chars().find(refused) {
+        return Err(BadName::Character(refused));
+    }
+    if name.ends_with(['.', ' ']) {
+        return Err(BadName::End);
+    }
+    if name.len() > MAX_LENGTH {
+        return Err(BadName::TooLong);
+    }
+    let device = name.split('.').next().unwrap_or(name);
+    let device = device.trim_end().to_uppercase();
+    let numbered = ["COM", "LPT"]
+        .iter()
+        .filter_map(|port| device.strip_prefix(port))
+        .any(|number| {
+            let mut number = number.chars();
+            let digit = |c| "0123456789¹²³".contains(c);
+            number.next().is_some_and(digit) && number.next().is_none()
+        });
+    if numbered || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&&*device) {
+        return Err(BadName::Reserved);
+    }
+    Ok(())
+}
+
+/// Whether the `document` is the item at `path`, or is somewhere in that folder.
+pub fn is_within(document: &str, path: &str) -> bool {
+    let rest = document.strip_prefix(path);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The path of the Document that the user means by `typed`, which may leave out the extension.
+pub fn document_path(typed: &str) -> String {
+    if typed.is_empty() || typed.ends_with('/') || is_document(Path::new(typed)) {
+        typed.into()
+    } else {
+        format!("{typed}.md")
+    }
 }
 
 /// Whether the name of `file` is one of a Document.

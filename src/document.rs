@@ -211,6 +211,19 @@ impl Document {
     }
 }
 
+/// Moves the Document or folder at `path` to the trash, then drops the Drafts of what was in it:
+/// kept, they would turn up in a new Document of the same name. The user has to agree to that.
+pub fn delete(vault: &Vault, path: &str, drafts: &Drafts) -> io::Result<()> {
+    let within = drafts.within(&vault.id(), path)?;
+    vault.delete(path)?;
+    for document in within {
+        if let Err(error) = drafts.discard(&vault.id(), &document) {
+            eprintln!("{document}: {error}");
+        }
+    }
+    Ok(())
+}
+
 /// Also after a panic elsewhere: the text in it is whole, and must not be lost.
 fn lock(text: &Mutex<String>) -> MutexGuard<'_, String> {
     text.lock().unwrap_or_else(PoisonError::into_inner)
