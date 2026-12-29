@@ -210,6 +210,66 @@ fn a_new_worktree_has_the_compiled_dependencies_but_not_the_app() {
 }
 
 #[test]
+fn a_merge_removes_only_worktrees_whose_work_is_merged() {
+    let (repo, id) = Repo::new();
+    repo.commit("a", &id);
+    let git = |args: &[&str]| {
+        let output = repo.run("git", args, "");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["branch", "-M", "develop"]);
+    git(&["config", "user.name", "a"]);
+    git(&["config", "user.email", "a@example.com"]);
+    let merged = ["done", "forwarded"];
+    let kept = ["new", "open", "dirty", "restarted"];
+    let folder = |name: &str| format!(".claude/worktrees/{name}");
+    for name in merged.into_iter().chain(kept) {
+        let branch = format!("feat/{name}");
+        git(&["worktree", "add", "-qb", &branch, &folder(name), "develop"]);
+    }
+    let commit = |name: &str| {
+        let output = repo.git_commit(&folder(name), name, &[]);
+        assert!(output.status.success(), "{output:?}");
+    };
+    // The first one moves develop on by itself.
+    commit("forwarded");
+    git(&["merge", "-q", "feat/forwarded"]);
+    for name in ["done", "dirty", "open"] {
+        commit(name);
+    }
+    fs::write(repo.0.path().join(folder("dirty")).join("b"), "").unwrap();
+    git(&["merge", "-q", "feat/done", "-m", "Merge"]);
+    git(&["merge", "-q", "feat/dirty", "-m", "Merge"]);
+    git(&[
+        "-C",
+        &folder("restarted"),
+        "reset",
+        "-q",
+        "--hard",
+        "develop",
+    ]);
+
+    // As git runs a hook: in the folder as the system calls it.
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/ticket-gate.sh");
+    let hook = ["-c", "cd -P . && exec \"$0\" post-merge", script];
+    let output = repo.run("sh", &hook, "");
+
+    assert!(output.status.success(), "{output:?}");
+    let left = |name: &str| {
+        let branch = repo.run(
+            "git",
+            &["rev-parse", "-q", "--verify", &format!("feat/{name}")],
+            "",
+        );
+        let folder = repo.0.path().join(folder(name)).exists();
+        assert_eq!(folder, branch.status.success(), "{name}");
+        folder
+    };
+    assert_eq!(merged.map(left), [false; 2]);
+    assert_eq!(kept.map(left), [true; 4]);
+}
+
+#[test]
 fn the_hook_refuses_only_task_done_on_a_ticket_of_this_repo() {
     let (repo, id) = Repo::new();
     let other = repo.add("advisor.b");
