@@ -208,6 +208,7 @@ fn the_rows_are_those_of_the_view() {
         for (row, block) in blocks.iter().enumerate() {
             if let Some(span) = block.span() {
                 assert_eq!(view.row_at(span.start), Some((row, span.start)), "{source}");
+                assert_eq!(view.row_start(row), Some(span.start), "{source}");
             }
         }
     }
@@ -217,4 +218,70 @@ fn the_rows_are_those_of_the_view() {
 fn a_footnote_is_in_the_last_row() {
     let view = ViewText::of("[^1]: a\n\nb[^1]\n\nc\n");
     assert_eq!(view.row_at(2), Some((2, 0)));
+}
+
+/// The view tells which box was clicked by where its mark is in the text it was given.
+#[test]
+fn a_box_is_checked_where_it_is_in_the_source() {
+    use gpui_kit::base::text::editor_host::{BlockNode, parse_markdown};
+
+    fn boxes(blocks: &[BlockNode], found: &mut Vec<std::ops::Range<usize>>) {
+        for block in blocks {
+            match block {
+                BlockNode::ListItem {
+                    children,
+                    task_marker,
+                    ..
+                } => {
+                    found.extend(task_marker.map(|mark| mark.start..mark.end));
+                    boxes(children, found);
+                }
+                BlockNode::Blockquote { children, .. }
+                | BlockNode::Surface { children, .. }
+                | BlockNode::List { children, .. } => boxes(children, found),
+                _ => {}
+            }
+        }
+    }
+
+    let source = "\
+# 할 일 $x$\r\n\r\n- [ ] [[가]] $y$\r\n  - [x] 나\r\n    1. [ ] 다\r\n
+> [!tldr]- 제목 $z$\n> - [ ] 라\n>   - [X] [ ] 마\n
+> [!warning]\n> 1) [ ] 바\n
+> - [x] 사\n> > * [ ] 아\n
+- > - [ ] # 자\n
+[ ] 차 `- [ ] 카`\n
+```\n- [ ] 타\n```\n";
+    let extensions = markcenter::view_text::Callout::ALL.into_iter().fold(
+        gpui_kit::component::text::MarkdownExtensions::default().raw_html(false),
+        |view, kind| {
+            let titled = format!("{}{}", kind.name(), markcenter::view_text::TITLED);
+            view.block_surface(kind.name(), |_, _| gpui_kit::div())
+                .block_surface(titled, |_, _| gpui_kit::div())
+        },
+    );
+    let blocks = parse_markdown(&ViewText::of(source).text, extensions.into()).unwrap();
+    let mut found = Vec::new();
+    boxes(&blocks, &mut found);
+    let tasks = [
+        ("[ ] [[가]]", "[x] [[가]]"),
+        ("[x] 나", "[ ] 나"),
+        ("[ ] 다", "[x] 다"),
+        ("[ ] 라", "[x] 라"),
+        ("[X] [ ] 마", "[ ] [ ] 마"),
+        ("[ ] 바", "[x] 바"),
+        ("[x] 사", "[ ] 사"),
+        ("[ ] 아", "[x] 아"),
+        ("[ ] # 자", "[x] # 자"),
+    ];
+    assert_eq!(found.len(), tasks.len());
+    for (mark, (before, after)) in found.into_iter().zip(tasks) {
+        let mut view = ViewText::of(source);
+        let at = view.check(mark, after.starts_with("[x]")).unwrap();
+        let mut changed = source.to_owned();
+        changed.replace_range(at..at + 1, &after[1..2]);
+        assert_eq!(changed, source.replace(before, after), "{before}");
+        // The view goes on with it as if it had been made of the new source.
+        assert_eq!(view.text, shown(&changed), "{before}");
+    }
 }

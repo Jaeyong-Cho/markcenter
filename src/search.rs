@@ -53,6 +53,32 @@ impl Query {
         self.0.is_empty()
     }
 
+    /// Where its matches are in the `text`, none within another.
+    pub fn within(&self, text: &str) -> Vec<Range<usize>> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut compared = String::with_capacity(text.len());
+        // Where the letter that each byte of `compared` is made of starts in the `text`.
+        let mut starts = Vec::with_capacity(text.len());
+        let mut letters = text.char_indices().peekable();
+        while let Some((start, _)) = letters.next() {
+            while letters.next_if(|(_, part)| joins(*part)).is_some() {}
+            let end = letters.peek().map_or(text.len(), |(at, _)| *at);
+            compared += &comparable(&text[start..end]);
+            starts.resize(compared.len(), start);
+        }
+        let matches = compared.match_indices(&self.0);
+        matches
+            .map(|(at, found)| {
+                let last = starts[at + found.len() - 1];
+                let after = starts[at + found.len()..].iter();
+                let end = after.copied().find(|start| *start > last);
+                starts[at]..end.unwrap_or(text.len())
+            })
+            .collect()
+    }
+
     /// What there is to show of the `line` that starts at `line_start` in the text of the
     /// `document`.
     fn line(&self, document: &str, line: &str, line_start: usize) -> Option<Line> {
@@ -88,6 +114,12 @@ impl Query {
 /// and its parts, as in the Hangul of file names on macOS.
 pub(crate) fn comparable(text: &str) -> String {
     NFC.normalize(text).to_lowercase()
+}
+
+/// Whether `letter` may be a part of the one before it: an accent, or a vowel or end of a Hangul
+/// syllable.
+fn joins(letter: char) -> bool {
+    matches!(letter, '\u{300}'..='\u{36f}' | '\u{1160}'..='\u{11ff}' | '\u{3099}' | '\u{309a}')
 }
 
 /// `text` in a form that starts with that of the same text while it is still being typed. A Hangul

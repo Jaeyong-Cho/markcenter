@@ -88,10 +88,6 @@ fn item(suggestion: Suggestion, text: &Rope) -> CompletionItem {
 
 impl OpenDocument {
     /// Whether the editor shows suggestions, of which Enter accepts one.
-    #[allow(
-        dead_code,
-        reason = "for ticket 19ba47c7, which answers Enter in lists"
-    )]
     pub fn is_suggesting(&self, cx: &App) -> bool {
         let editor = self.open_editor();
         editor.is_some_and(|editor| editor.read(cx).completion_menu_state().open)

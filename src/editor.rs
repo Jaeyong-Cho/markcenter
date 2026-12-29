@@ -26,6 +26,7 @@ use crate::editor_link::suggest_links;
 use crate::navigate::Position;
 use crate::open::{Content, notify};
 use crate::problem::problem;
+use crate::typing;
 
 /// How long the user stops typing before a save.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -113,7 +114,7 @@ impl OpenDocument {
         self.editor.as_ref()
     }
 
-    fn editor(
+    pub fn editor(
         &mut self,
         app: WeakEntity<Markcenter>,
         window: &mut Window,
@@ -372,12 +373,9 @@ impl Markcenter {
                 this.follow_link_in_source(event.position, window, cx);
             }
         });
+        let field = div().flex_1().min_h_0().px_5().py_2();
         Some(
-            div()
-                .flex_1()
-                .min_h_0()
-                .px_5()
-                .py_2()
+            typing::with_keys(field, &document, &editor)
                 .capture_any_mouse_down(follow)
                 .child(
                     Editor::new(&editor)
