@@ -24,6 +24,14 @@ _Avoid_: Wikilink (names only the second form), reference
 A **Link** seen from the **Document** it leads to.
 _Avoid_: Incoming link, mention
 
+**Source**:
+The Markdown of a **Document** as it is written, where the user edits it.
+_Avoid_: Editor, raw view
+
+**Rendered**:
+A **Document** shown as Markdown draws it, with headings, links and code laid out.
+_Avoid_: Preview, reading view
+
 **Draft**:
 The user's changes to a **Document** that are not yet saved to its **Vault**.
 _Avoid_: Buffer, unsaved copy

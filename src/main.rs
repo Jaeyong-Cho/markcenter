@@ -208,6 +208,8 @@ impl Markcenter {
                 return div().flex_1().min_h_0().child(
                     TextView::new(text)
                         .scrollable(true)
+                        .heading_style(theme::heading_style)
+                        .inline_code_style(theme::inline_code_style())
                         // Keeps text such as `<name>` visible.
                         .markdown_extensions(
                             callout::surfaces(MarkdownExtensions::default().raw_html(false))
