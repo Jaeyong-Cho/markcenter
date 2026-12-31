@@ -46,6 +46,14 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
+# gpui-kit 1.1.0 with a way to color headings (ADR 0003). The crates of one release go together,
+# or the app would hold two gpui-base. Drop this once a release of gpui-kit has the change.
+[patch.crates-io]
+gpui-base = { git = "https://github.com/Jaeyong-Cho/gpui-kit", rev = "caead8b15eabd60c14ba6e5165755a1aa86ccaf1" }
+gpui-component = { git = "https://github.com/Jaeyong-Cho/gpui-kit", rev = "caead8b15eabd60c14ba6e5165755a1aa86ccaf1" }
+gpui-component-macros = { git = "https://github.com/Jaeyong-Cho/gpui-kit", rev = "caead8b15eabd60c14ba6e5165755a1aa86ccaf1" }
+gpui-kit-assets = { git = "https://github.com/Jaeyong-Cho/gpui-kit", rev = "caead8b15eabd60c14ba6e5165755a1aa86ccaf1" }
+
 [build-dependencies]
 embed-resource = "3"
 

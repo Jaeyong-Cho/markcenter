@@ -16,12 +16,17 @@ pub fn init(cx: &mut App) {
 }
 
 /// The color of a heading at each level, from 1: Token's `@markup.heading.1` to `.6`, which the
-/// syntax theme cannot hold.
+/// syntax theme cannot hold. The Source and the Rendered pane share them.
 const HEADINGS: [u32; 6] = [0x863716, 0x6d4717, 0x465509, 0x315270, 0x365a33, 0x61457c];
 
 /// From 1 to 6.
 pub fn heading(level: usize) -> Hsla {
     rgb(HEADINGS[level - 1]).into()
+}
+
+/// Of a heading in the Rendered pane, from level 1 to 6.
+pub fn heading_style(level: u8) -> StyleRefinement {
+    StyleRefinement::default().text_color(heading(level.into()))
 }
 
 pub fn app_icon(cx: &App) -> impl IntoElement {
@@ -38,7 +43,19 @@ mod tests {
     use serde_json::Value;
 
     // Not `super::*`: GPUI's own `test` attribute would come with it.
-    use super::TOKEN_LIGHT;
+    use super::{TOKEN_LIGHT, heading_style};
+    use gpui_kit::{Hsla, rgb};
+
+    #[test]
+    fn a_rendered_heading_takes_tokens_color_for_its_level() {
+        let tokens = [0x863716, 0x6d4717, 0x465509, 0x315270, 0x365a33, 0x61457c];
+        for (level, color) in (1..).zip(tokens) {
+            assert_eq!(
+                heading_style(level).text.color,
+                Some(Hsla::from(rgb(color)))
+            );
+        }
+    }
 
     /// The component library drops a key it does not know, or a color it cannot read, in silence.
     #[test]
