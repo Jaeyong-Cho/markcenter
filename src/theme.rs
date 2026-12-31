@@ -20,13 +20,37 @@ pub fn init(cx: &mut App) {
 const HEADINGS: [u32; 6] = [0x863716, 0x6d4717, 0x465509, 0x315270, 0x365a33, 0x61457c];
 
 /// From 1 to 6.
-pub fn heading(level: usize) -> Hsla {
-    rgb(HEADINGS[level - 1]).into()
+fn heading(level: u8) -> Hsla {
+    rgb(HEADINGS[usize::from(level) - 1]).into()
 }
 
 /// Of a heading in the Rendered pane, from level 1 to 6.
 pub fn heading_style(level: u8) -> StyleRefinement {
-    StyleRefinement::default().text_color(heading(level.into()))
+    StyleRefinement::default().text_color(heading(level))
+}
+
+/// Of inline code in the Rendered pane: Token's green, as `text.literal` has in the syntax theme,
+/// which the component library does not apply there.
+pub fn inline_code_style() -> StyleRefinement {
+    StyleRefinement::default().text_color(rgb(0x365a33))
+}
+
+/// Of a span of the Source: the `name` that `highlight::spans` gave it and the `style` of that name
+/// in the syntax theme, with what the theme cannot say.
+pub fn source_style(name: &str, mut style: HighlightStyle) -> HighlightStyle {
+    if let Some(level) = name
+        .strip_prefix("title.")
+        .and_then(|level| level.parse().ok())
+    {
+        style.color = Some(heading(level));
+    }
+    if name == "link_uri" {
+        style.underline = Some(UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        });
+    }
+    style
 }
 
 pub fn app_icon(cx: &App) -> impl IntoElement {
@@ -43,8 +67,22 @@ mod tests {
     use serde_json::Value;
 
     // Not `super::*`: GPUI's own `test` attribute would come with it.
-    use super::{TOKEN_LIGHT, heading_style};
-    use gpui_kit::{Hsla, rgb};
+    use super::{TOKEN_LIGHT, heading_style, inline_code_style, source_style};
+    use gpui_kit::{HighlightStyle, Hsla, rgb};
+
+    #[test]
+    fn rendered_inline_code_is_tokens_green() {
+        assert_eq!(
+            inline_code_style().text.color,
+            Some(Hsla::from(rgb(0x365a33)))
+        );
+    }
+
+    #[test]
+    fn a_link_url_in_the_source_is_underlined() {
+        let style = source_style("link_uri", HighlightStyle::default());
+        assert!(style.underline.is_some());
+    }
 
     #[test]
     fn a_rendered_heading_takes_tokens_color_for_its_level() {
@@ -76,6 +114,8 @@ mod tests {
             let style_read = &read["highlight"]["syntax"][name];
             for (key, value) in style.as_object().unwrap() {
                 assert!(!style_read[key].is_null(), "{name}.{key}");
+                // The component library reads "underline" as upright text, with no line.
+                assert_ne!(value, "underline", "{name}.{key}");
                 if key == "color" {
                     assert!(try_parse_color(value.as_str().unwrap()).is_ok(), "{name}");
                 }

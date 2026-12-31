@@ -44,7 +44,9 @@ fn fence(line: &str) -> &str {
 }
 
 /// The name of a heading at each level, which a syntax theme without it reads as `title`.
-const TITLES: [&str; 6] = ["title.1", "title.2", "title.3", "title.4", "title.5", "title.6"];
+const TITLES: [&str; 6] = [
+    "title.1", "title.2", "title.3", "title.4", "title.5", "title.6",
+];
 
 /// From 1 to 6, when the `line` is a heading.
 fn heading_level(line: &str) -> Option<usize> {
@@ -67,6 +69,12 @@ fn marked(line: &str, start: usize, spans: &mut Vec<(Range<usize>, &'static str)
             ("*", "*", "emphasis")
         } else if rest.starts_with("[[") {
             ("[[", "]]", "link_uri")
+        } else if rest.starts_with('[')
+            && rest
+                .find(']')
+                .is_some_and(|end| rest[end..].starts_with("]("))
+        {
+            ("[", "]", "link_text")
         } else if rest.starts_with('(') && line[..open].ends_with(']') {
             ("(", ")", "link_uri")
         } else {

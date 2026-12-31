@@ -85,8 +85,7 @@
         "color": "#315270"
       },
       "link_uri": {
-        "color": "#315270",
-        "font_style": "underline"
+        "color": "#315270"
       },
       "number": {
         "color": "#1d5f5e"

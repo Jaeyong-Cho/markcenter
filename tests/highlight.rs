@@ -17,6 +17,7 @@ fn headings_and_marked_text_are_colored() {
             ("**굵게**", "emphasis.strong"),
             ("*기울임*", "emphasis"),
             ("`코드`", "text.literal"),
+            ("[a]", "link_text"),
             ("(b.md)", "link_uri"),
             ("[[이름]]", "link_uri"),
         ]
