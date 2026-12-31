@@ -15,6 +15,15 @@ pub fn init(cx: &mut App) {
     Theme::change(ThemeMode::Light, None, cx);
 }
 
+/// The color of a heading at each level, from 1: Token's `@markup.heading.1` to `.6`, which the
+/// syntax theme cannot hold.
+const HEADINGS: [u32; 6] = [0x863716, 0x6d4717, 0x465509, 0x315270, 0x365a33, 0x61457c];
+
+/// From 1 to 6.
+pub fn heading(level: usize) -> Hsla {
+    rgb(HEADINGS[level - 1]).into()
+}
+
 pub fn app_icon(cx: &App) -> impl IntoElement {
     svg()
         .data(include_bytes!("../assets/mark.svg"))
@@ -40,6 +49,20 @@ mod tests {
         for (key, color) in file["colors"].as_object().unwrap() {
             assert_eq!(&read["colors"][key], color, "{key}");
             assert!(try_parse_color(color.as_str().unwrap()).is_ok(), "{key}");
+        }
+        let highlight = file["highlight"].as_object().unwrap();
+        for (key, value) in highlight.iter().filter(|(key, _)| *key != "syntax") {
+            assert!(!read["highlight"][key].is_null(), "{key}");
+            assert!(try_parse_color(value.as_str().unwrap()).is_ok(), "{key}");
+        }
+        for (name, style) in highlight["syntax"].as_object().unwrap() {
+            let style_read = &read["highlight"]["syntax"][name];
+            for (key, value) in style.as_object().unwrap() {
+                assert!(!style_read[key].is_null(), "{name}.{key}");
+                if key == "color" {
+                    assert!(try_parse_color(value.as_str().unwrap()).is_ok(), "{name}");
+                }
+            }
         }
     }
 }

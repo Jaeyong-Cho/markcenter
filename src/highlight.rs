@@ -23,8 +23,8 @@ pub fn spans(source: &str) -> Vec<(Range<usize>, &'static str)> {
         } else if !fence.is_empty() {
             spans.push((start..end, "text.literal"));
             open = Some(fence);
-        } else if is_heading(line) {
-            spans.push((start..end, "title"));
+        } else if let Some(level) = heading_level(line) {
+            spans.push((start..end, TITLES[level - 1]));
         } else {
             marked(line, start, &mut spans);
         }
@@ -43,9 +43,14 @@ fn fence(line: &str) -> &str {
     if fence.len() < 3 { "" } else { fence }
 }
 
-fn is_heading(line: &str) -> bool {
+/// The name of a heading at each level, which a syntax theme without it reads as `title`.
+const TITLES: [&str; 6] = ["title.1", "title.2", "title.3", "title.4", "title.5", "title.6"];
+
+/// From 1 to 6, when the `line` is a heading.
+fn heading_level(line: &str) -> Option<usize> {
     let text = line.trim_start_matches('#');
-    (1..=6).contains(&(line.len() - text.len())) && text.starts_with(char::is_whitespace)
+    let level = line.len() - text.len();
+    ((1..=6).contains(&level) && text.starts_with(char::is_whitespace)).then_some(level)
 }
 
 /// Those within a `line` that begins at `start`: each a pair of marks and what they enclose.
