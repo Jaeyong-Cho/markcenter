@@ -27,6 +27,7 @@ use crate::Markcenter;
 use crate::editor_link::suggest_links;
 use crate::open::{Content, notify};
 use crate::problem::problem;
+use crate::theme;
 use crate::typing;
 
 /// How long after a change the Draft is kept on this computer. A crash loses no more than that.
@@ -933,7 +934,11 @@ impl InputHighlighter for Colors {
             if at < start {
                 styles.push((at..start, HighlightStyle::default()));
             }
-            styles.push((start..end, resolver.style(name).unwrap_or_default()));
+            let mut style = resolver.style(name).unwrap_or_default();
+            if let Some(level) = name.strip_prefix("title.") {
+                style.color = Some(theme::heading(level.parse().expect("from 1 to 6")));
+            }
+            styles.push((start..end, style));
             at = end;
         }
         if at < range.end {
